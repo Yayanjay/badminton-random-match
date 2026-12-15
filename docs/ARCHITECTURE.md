@@ -765,3 +765,147 @@ For each court $c$ with Team A $(a_1, a_2)$ and Team B $(b_1, b_2)$ (or $a_1$ vs
 | **M2: Core Backend & Engine** | `ZAY-28`, `ZAY-29`, `ZAY-30`, `ZAY-31` | Dual SQLite/D1 adapter + migrations, `HOST_PIN` auth + rate-limit, matchmaking engine, rosters/archive/stats/JSON backup APIs | Backend Architect |
 | **M3: Frontend PWA & Packaging** | `ZAY-32`, `ZAY-33`, `ZAY-34`, `ZAY-35`, `ZAY-36` | Svelte 5 PWA shell, bilingual ID/EN, rosters/config, live courts + swap + scoring, leaderboards/history/backup UI, cost splitter, Docker + CF Workers deploy & MIT docs | Frontend Developer |
 | **M4: Security & QA Sign-Off** | `ZAY-37`, `ZAY-38` | AppSec audit (PIN timing/rate-limit, raw SQL, JSON import, XSS/CSP) & edge-case QA matrix (D1 vs VPS parity, matchmaking fairness, mobile UX) | Security Specialist, QA Engineer |
+| **M5: Per-Court Queue (v1.1)** | `ZAY-44`..`ZAY-48` | Optional independent per-court queue mode for 2+ courts (`0002_per_court_queue.sql`, `busyPlayerIds` locking, per-court Live UI, QA) | System Architect, UI/UX Designer, Backend Architect, Frontend Developer, QA Engineer |
+
+---
+
+## 11. Per-Court Queue Mode (`per_court_queue` — `ZAY-44`)
+
+When clubs play across **2 or more courts**, matches frequently finish at different times. **Per-Court Queue Mode** lets each court advance independently (`pending` -> `in_progress` -> `completed` -> `Next match`) while locking players on other active courts so double-booking is impossible.
+
+### 11.1 Additive SQL Migration (`migrations/0002_per_court_queue.sql`)
+Compatible with both **Cloudflare D1** and **VPS SQLite (`better-sqlite3` WAL)** with zero table rebuilds:
+
+```sql
+-- 0002_per_court_queue.sql
+-- Adds optional independent per-court queue mode for 2+ court sessions
+ALTER TABLE sessions
+  ADD COLUMN per_court_queue INTEGER NOT NULL DEFAULT 0 CHECK (per_court_queue IN (0, 1));
+```
+
+- **VPS Migration Runner (`src/server/db/migrate.ts`):** Automatically discovers `*.sql` files in `migrations/` sorted lexicographically, skips any filename already recorded in `_migrations`, executes `0002_per_court_queue.sql`, and inserts its filename into `_migrations`. Idempotent on repeated boots.
+- **Cloudflare D1 Runner:** Applied via `wrangler d1 migrations apply DB --local` / `--remote` (tracked automatically in `d1_migrations`).
+- **Config Validation Rules:**
+  - `perCourtQueue: true` is permitted **only** when `scheduleMode === 'round_by_round'` **and** `courtCount >= 2`. Any other combination (`courtCount === 1`, `full_schedule`, or `americano`) MUST be rejected with `400 VALIDATION_ERROR`.
+  - `perCourtQueue` is immutable after session creation (`PATCH /api/sessions/:id` does not allow toggling it mid-session).
+
+### 11.2 Data Model & Independent Court Lifecycle (Zero Schema Changes to `rounds` / `matches`)
+In `0001_initial_schema.sql`, `rounds.status` supports `('pending', 'in_progress', 'completed')` while `matches.status` supports `('pending', 'completed')`. To preserve all existing `CHECK` and `UNIQUE` constraints without rebuilding `matches`:
+
+- **1-Match-Per-Round Representation:** When `session.perCourtQueue === true`, every single court-match owns its own `rounds` row:
+  - `rounds.round_number` is a strictly increasing monotonic sequence (`1, 2, 3, ...`) across the session (`UNIQUE(session_id, round_number)` satisfied).
+  - Each `rounds` row has **exactly one** child row in `matches` for `court_number = c` (`UNIQUE(round_id, court_number)` satisfied).
+- **Initial Session Creation (`POST /api/sessions` with `perCourtQueue: true`):**
+  1. Run the existing multi-court `generateNextRound(...)` once to produce balanced, disjoint starting matchups across `usableCourts` (e.g., Court 1 and Court 2).
+  2. Persist each court's starting match as its own 1-match `rounds` row (`round_number = 1..usableCourts`, each `status = 'pending'`, with its single `matches` row and initial `round_benches` snapshot) in one atomic `db.batch()`.
+- **Independent Court Lifecycle Mapping:**
+
+| Court Card State | `rounds.status` | `matches.status` | Allowed Host Actions | Players Locked (`busyPlayerIds`)? |
+| :--- | :--- | :--- | :--- | :--- |
+| **Not Started** | `'pending'` | `'pending'` | `Start`, `Reshuffle`, `2-Player Swap`, `Enter Score` | Yes (for other courts) |
+| **Playing** | `'in_progress'` | `'pending'` | `Enter Score` (Reshuffle & Swap return `409`) | Yes (for other courts) |
+| **Finished** | `'completed'` | `'completed'` | `Edit Score`, `Next Match` (`POST .../courts/:c/next`) | No (players return to `freePool`) |
+
+- **Zero-Change Compatibility & D1 Safety:**
+  - `StatsRepository` (`getSessionLeaderboard`, `getAllTimeLeaderboard`) and `ExpensesRepository` require **zero SQL changes** because they aggregate completed `matches` directly.
+  - **D1 100-Param Guard (`RoundsRepository.listRoundsForSession`):** Because long per-court sessions can generate more `rounds` rows than synchronous sessions, chunk `WHERE round_id IN (...)` queries into batches of at most `50` IDs.
+
+### 11.3 Independent Court Sequence Flow
+
+```mermaid
+sequenceDiagram
+    actor H as Host
+    participant FE as Live Tab (Per-Court)
+    participant API as Hono API + Engine
+    participant DB as SQLite / D1
+
+    Note over FE,DB: Court 1 (roundId=r1, pending) & Court 2 (roundId=r2, in_progress)
+    H->>FE: Tap "Start" on Court 1
+    FE->>API: POST /api/sessions/:id/rounds/r1/start
+    API->>DB: UPDATE rounds SET status='in_progress' WHERE id='r1'
+    API-->>FE: 200 OK (Court 1 now Playing)
+
+    H->>FE: Save score on Court 1 (21-17)
+    FE->>API: PATCH /api/matches/:m1/score
+    API->>DB: batch(match=completed, round r1=completed)
+    API-->>FE: 200 OK (Court 1 Finished; Court 2 still Playing)
+
+    H->>FE: Tap "Next match" on Court 1
+    FE->>API: POST /api/sessions/:id/courts/1/next
+    API->>DB: Load active players, all rounds, other non-completed courts
+    API->>API: busyPlayerIds = Court 2 players; freePool = active - busy
+    API->>API: generateCourtMatch(court=1, freePool, prioritize freeBench)
+    API->>DB: batch(INSERT round r3 [pending], INSERT match m3, INSERT benches)
+    API-->>FE: 201 Created { round: r3, freeBench }
+```
+
+### 11.4 Single-Court Matchmaking Algorithm (`generateCourtMatch`)
+Added to `src/shared/matchmaking/engine.ts` as a pure, deterministic function:
+
+1. **Compute `busyPlayerIds`:**
+   - Inspect every `rounds` row in the session where `round.status !== 'completed'` (`'pending'` or `'in_progress'`).
+   - Exclude the target round itself when **reshuffling** a `'pending'` court (so its players re-enter the candidate pool).
+   - Add all `teamA` and `teamB` player IDs from those remaining non-completed rounds into `busyPlayerIds`.
+2. **Compute `freePool` & Capacity Check:**
+   - `freePool = activeSessionPlayers.filter(p => !busyPlayerIds.has(p.id))`.
+   - `slotsNeeded = format === 'singles' ? 2 : 4`.
+   - If `freePool.length < slotsNeeded`, throw `AppError(400, 'INSUFFICIENT_PLAYERS', 'Not enough free players available for this court.', { required: slotsNeeded, active: freePool.length })`.
+3. **Bench Priority & Late-Joiner Fairness:**
+   - `justFinishedIds`: player IDs from the most recent `'completed'` match on `targetCourtNumber` (empty set when reshuffling a `'pending'` court).
+   - `currentFreeBenchIds`: `freePool` players NOT in `justFinishedIds` (naturally includes players waiting on the bench and newly added late joiners).
+   - `effectiveGames(p) = actualGamesPlayed(p) + p.joinPlayOffset`, where `actualGamesPlayed` counts all prior completed matches (plus any currently active match).
+   - When `fairBenchRotation === true`, sort `freePool` by:
+     1. `isInCurrentFreeBench(p)` DESC (waiting bench players & late joiners play before anyone who just finished on `targetCourtNumber`)
+     2. `effectiveGames(p)` ASC
+     3. Seeded PRNG tie-breaker (`hashSeed(sessionId + ":court:" + targetCourtNumber + ":r:" + nextRoundNumber + ":n:" + reshuffleNonce)`)
+   - Take the top `slotsNeeded` players to play; remaining `freePool` players become the updated `freeBench`.
+4. **0-Bench Partner Rotation & Penalty Scoring:**
+   - Run the existing single-court penalty solver (`K = 250` restarts + pairwise refinement) on the `slotsNeeded` players.
+   - **0-Bench Case** (e.g., 8 active players, 2 doubles courts, Court 2 busy, `freePool.length === 4` = the 4 players who just finished Court 1):
+     - Generation succeeds (no error).
+     - Seed `lastRoundPartners` from Court 1's just-completed match so the `+1000` consecutive-repeat-partner penalty actively **rotates partners** among those 4 players instead of repeating the same pairs.
+   - **Gender Rules:** Applies the same `+5000` gender-violation penalty and emits `GENDER_FALLBACK` warning on the new round if `freePool` cannot satisfy `mixed` / `mens` / `womens`.
+
+### 11.5 Exact HTTP API Contracts & DTO Updates
+
+#### Updated & New TypeScript DTOs (`src/shared/types.ts`)
+```ts
+// Add to SessionDto:
+perCourtQueue: boolean;
+
+// Add to CreateSessionInput:
+perCourtQueue?: boolean; // default false; valid only if scheduleMode === 'round_by_round' && courtCount >= 2
+
+// New derived slot summary on SessionSnapshotDto (present when session.perCourtQueue === true):
+export interface CourtQueueSlotDto {
+  courtNumber: number;              // 1..session.courtCount
+  courtMatchNumber: number;         // 1-based match count on this court (e.g. Match #3)
+  roundId: string | null;           // latest 1-match round ID for this court
+  roundStatus: RoundStatus | null;  // 'pending' | 'in_progress' | 'completed'
+  match: MatchDto | null;           // latest match on this court
+  warnings: RoundWarning[];
+  canGenerateNext: boolean;         // true iff roundStatus === 'completed' && freePlayerCount >= slotsNeeded
+  freePlayerCount: number;          // current freeBench + this court's players if completed
+}
+
+// Add optional fields to SessionSnapshotDto (undefined when perCourtQueue === false):
+freeBench?: string[];               // live active players not in any pending/in_progress match
+courtSlots?: CourtQueueSlotDto[];   // ordered 1..session.courtCount
+```
+
+#### Endpoint Contracts
+| Method | Path | Access | Behavior in `perCourtQueue === true` | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `POST` | `/api/sessions` | Host | Accepts `perCourtQueue?: boolean`. Validates `scheduleMode === 'round_by_round' && courtCount >= 2`. Creates 1 `pending` round per usable court atomically. | `201`, `400`, `401` |
+| `GET` | `/api/sessions/:id` | Public | Returns standard `rounds[]` plus derived `freeBench` and `courtSlots` when `perCourtQueue === true`. `ETag` / `304` unchanged. | `200`, `304`, `404` |
+| `POST` | `/api/sessions/:id/courts/:courtNumber/next` | Host | Validates `session.perCourtQueue === true`, `1 <= courtNumber <= courtCount`, and latest round on `:courtNumber` is `'completed'` (else `409 ROUND_ALREADY_STARTED`). Runs `generateCourtMatch` excluding `busyPlayerIds`, inserts new 1-match `rounds` row atomically via `db.batch()`, returns `{ round, freeBench }`. | `201`, `400`, `401`, `404`, `409` |
+| `POST` | `/api/sessions/:id/rounds/:roundId/start` | Host | Reused directly: marks that court's `pending` round as `'in_progress'` (locks reshuffle/swap for that court only). | `200`, `404`, `409` |
+| `POST` | `/api/sessions/:id/rounds/:roundId/reshuffle` | Host | Reused: asserts `round.status === 'pending'`, excludes `busyPlayerIds` from all OTHER non-completed courts, increments `reshuffle_nonce`, replaces only this court's match & bench snapshot atomically. | `200`, `400`, `409` |
+| `POST` | `/api/sessions/:id/rounds/:roundId/swap` | Host | Reused: asserts `round.status === 'pending'`, computes `busyPlayerIds` from all OTHER non-completed courts and live `freeBench`. Rejects with `409 ROUND_ALREADY_STARTED` if either `playerAId` or `playerBId` is in `busyPlayerIds`. Allows court-internal swap or court-with-`freeBench` swap (including late joiners), updates `matches`, `round_benches`, and `warnings_json` atomically. | `200`, `400`, `409` |
+| `POST` | `/api/sessions/:id/rounds/generate` | Host | Returns `400 VALIDATION_ERROR` when `session.perCourtQueue === true` (callers must use `/courts/:courtNumber/next`). | `400` |
+| `PATCH` | `/api/matches/:matchId/score` | Host | Reused unchanged: sets `match.status = 'completed'` and (since 1 match/round) sets parent `round.status = 'completed'`. | `200`, `400`, `404` |
+
+### 11.6 Backup v1 Export / Import Compatibility
+- **`BackupSessionRow` (`schemaVersion: 1`):** Export includes `per_court_queue: 0 | 1`.
+- **Backward-Compatible Import:** `validateBackupEnvelope` and `BackupRepository.importBackupAtomic` treat `s.per_court_queue` as optional (`0 | 1`, defaulting to `0` when omitted), so backups exported before `0002_per_court_queue.sql` restore cleanly with zero errors.
+

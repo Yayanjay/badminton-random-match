@@ -32,6 +32,7 @@ interface SessionRow {
   skill_balancing: number;
   avoid_repeats: number;
   fair_bench_rotation: number;
+  per_court_queue: number;
   started_at: string;
   ended_at: string | null;
   created_at: string;
@@ -71,6 +72,7 @@ function mapSession(row: SessionRow): SessionDto {
     courtCount: Number(row.court_count),
     targetScore: Number(row.target_score),
     totalRounds: row.total_rounds !== null ? Number(row.total_rounds) : null,
+    perCourtQueue: Number(row.per_court_queue) === 1,
     rules: {
       skillBalancing: Number(row.skill_balancing) === 1,
       avoidRepeats: Number(row.avoid_repeats) === 1,
@@ -270,9 +272,9 @@ export class SessionsRepository {
         sql: `INSERT INTO sessions (
                 id, club_id, title, status, format, gender_rule, schedule_mode,
                 court_count, target_score, total_rounds,
-                skill_balancing, avoid_repeats, fair_bench_rotation,
+                skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
                 started_at, ended_at, created_at, updated_at
-              ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+              ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         params: [
           sessionId,
           input.clubId ?? null,
@@ -286,6 +288,7 @@ export class SessionsRepository {
           input.skillBalancing === false ? 0 : 1,
           input.scheduleMode === 'americano' || input.avoidRepeats !== false ? 1 : 0,
           input.scheduleMode === 'americano' || input.fairBenchRotation !== false ? 1 : 0,
+          input.perCourtQueue ? 1 : 0,
           now,
           now,
           now,
@@ -325,6 +328,14 @@ export class SessionsRepository {
     const nextStatus = input.status ?? existing.status;
     const nextGenderRule = input.genderRule ?? existing.genderRule;
     const nextCourtCount = input.courtCount ?? existing.courtCount;
+    if (existing.perCourtQueue && nextCourtCount < 2) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'courtCount must be at least 2 when perCourtQueue is enabled.',
+        { field: 'courtCount' },
+      );
+    }
     const nextTargetScore = input.targetScore ?? existing.targetScore;
     const nextTotalRounds =
       input.totalRounds !== undefined ? input.totalRounds : existing.totalRounds;

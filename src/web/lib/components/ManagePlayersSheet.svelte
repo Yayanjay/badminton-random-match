@@ -20,6 +20,7 @@
     open: boolean;
     snapshot: SessionSnapshotDto;
     canRebuildCurrentRound: boolean;
+    perCourtQueue?: boolean;
     onClose: () => void;
     onChanged: () => Promise<void>;
     onRebuildRound?: () => Promise<void>;
@@ -29,10 +30,13 @@
     open,
     snapshot,
     canRebuildCurrentRound,
+    perCourtQueue,
     onClose,
     onChanged,
     onRebuildRound,
   }: Props = $props();
+
+  const isPerCourtQueue = $derived(perCourtQueue ?? snapshot.session.perCourtQueue);
 
   let view = $state<'list' | 'add'>('list');
   let filter = $state<'all' | SessionPlayerStatus>('all');
@@ -151,8 +155,8 @@
   {#if view === 'list'}
     <div class="space-y-3">
       <div class="flex items-center justify-between gap-2 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
-        <span>{t('players.applies_next')}</span>
-        {#if canRebuildCurrentRound && onRebuildRound}
+        <span>{isPerCourtQueue ? t('players.applies_next_match') : t('players.applies_next')}</span>
+        {#if !isPerCourtQueue && canRebuildCurrentRound && onRebuildRound}
           <button
             type="button"
             disabled={busy}

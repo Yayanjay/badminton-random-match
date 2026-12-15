@@ -1,13 +1,19 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import {
+  computeBusyPlayerIds,
   generateFullSchedule,
   generateNextRound,
 } from '../../shared/matchmaking/engine.js';
 import {
   AppError,
+  type CourtQueueSlotDto,
   type GeneratedRound,
+  type MatchDto,
   type MatchmakingConfig,
   type MatchmakingPlayer,
+  type RoundDto,
+  type SessionDto,
+  type SessionPlayerDto,
   type SessionSnapshotDto,
   type SessionStatus,
 } from '../../shared/types.js';
@@ -57,6 +63,56 @@ function matchesIfNoneMatch(headerValue: string | undefined, etag: string): bool
   return false;
 }
 
+function derivePerCourtSnapshot(
+  session: SessionDto,
+  players: readonly SessionPlayerDto[],
+  rounds: readonly RoundDto[],
+): { freeBench: string[]; courtSlots: CourtQueueSlotDto[] } {
+  const slotsNeeded = session.format === 'singles' ? 2 : 4;
+  const busyPlayerIds = computeBusyPlayerIds(rounds);
+  const freeBench = players
+    .filter((p) => p.status === 'active' && !busyPlayerIds.has(p.id))
+    .map((p) => p.id);
+
+  const courtSlots: CourtQueueSlotDto[] = [];
+  for (let courtNumber = 1; courtNumber <= session.courtCount; courtNumber += 1) {
+    const courtEntries: Array<{ round: RoundDto; match: MatchDto }> = [];
+    for (const round of rounds) {
+      const match = round.matches.find((m) => m.courtNumber === courtNumber);
+      if (match) {
+        courtEntries.push({ round, match });
+      }
+    }
+
+    const courtMatchNumber = courtEntries.length;
+    const latest = courtEntries.length > 0 ? courtEntries[courtEntries.length - 1] : null;
+    const roundId = latest ? latest.round.id : null;
+    const roundStatus = latest ? latest.round.status : null;
+    const match = latest ? latest.match : null;
+    const warnings = latest
+      ? latest.round.warnings.filter((w) => w.courtNumber === courtNumber)
+      : [];
+    const freePlayerCount = freeBench.length;
+    const canGenerateNext =
+      session.status === 'active' &&
+      (roundStatus === null || roundStatus === 'completed') &&
+      freePlayerCount >= slotsNeeded;
+
+    courtSlots.push({
+      courtNumber,
+      courtMatchNumber,
+      roundId,
+      roundStatus,
+      match,
+      warnings,
+      canGenerateNext,
+      freePlayerCount,
+    });
+  }
+
+  return { freeBench, courtSlots };
+}
+
 export function createSessionsRoutes(deps: {
   clubsRepo: ClubsRepository;
   sessionsRepo: SessionsRepository;
@@ -80,6 +136,19 @@ export function createSessionsRoutes(deps: {
       deps.statsRepo.getSessionLeaderboard(sessionId, session.scheduleMode),
       deps.expensesRepo.getSessionExpense(sessionId),
     ]);
+
+    if (session.perCourtQueue) {
+      const { freeBench, courtSlots } = derivePerCourtSnapshot(session, players, rounds);
+      return {
+        session,
+        players,
+        rounds,
+        leaderboard,
+        expense,
+        freeBench,
+        courtSlots,
+      };
+    }
 
     return {
       session,
@@ -275,6 +344,22 @@ export function createSessionsRoutes(deps: {
         config: mmConfig,
         priorRounds: [],
       });
+    } else if (input.perCourtQueue && input.generateFirstRound) {
+      const firstRound = generateNextRound({
+        sessionId,
+        roundNumber: 1,
+        reshuffleNonce: 0,
+        players: mmPlayers,
+        config: mmConfig,
+        priorRounds: [],
+      });
+      initialRounds = firstRound.matches.map((match, idx) => ({
+        roundNumber: idx + 1,
+        reshuffleNonce: 0,
+        matches: [match],
+        bench: firstRound.bench,
+        warnings: firstRound.warnings.filter((w) => w.courtNumber === match.courtNumber),
+      }));
     } else if (input.generateFirstRound) {
       initialRounds = [
         generateNextRound({

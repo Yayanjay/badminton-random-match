@@ -129,6 +129,7 @@ export interface SessionDto {
   courtCount: number;
   targetScore: number;
   totalRounds: number | null;
+  perCourtQueue: boolean;
   rules: SessionRulesDto;
   startedAt: string;
   endedAt: string | null;
@@ -287,12 +288,25 @@ export interface UpdateExpenseParticipantInput {
   isPaid?: boolean;
 }
 
+export interface CourtQueueSlotDto {
+  courtNumber: number;
+  courtMatchNumber: number;
+  roundId: string | null;
+  roundStatus: RoundStatus | null;
+  match: MatchDto | null;
+  warnings: RoundWarning[];
+  canGenerateNext: boolean;
+  freePlayerCount: number;
+}
+
 export interface SessionSnapshotDto {
   session: SessionDto;
   players: SessionPlayerDto[];
   rounds: RoundDto[];
   leaderboard: SessionLeaderboardEntry[];
   expense: SessionExpenseResponse;
+  freeBench?: string[];
+  courtSlots?: CourtQueueSlotDto[];
 }
 
 // --- Session Create / Update / Mutation Inputs ---
@@ -313,6 +327,7 @@ export interface CreateSessionInput {
   courtCount: number;
   targetScore?: number;
   totalRounds?: number | null;
+  perCourtQueue?: boolean;
   skillBalancing?: boolean;
   avoidRepeats?: boolean;
   fairBenchRotation?: boolean;
@@ -439,6 +454,7 @@ export interface BackupSessionRow {
   skill_balancing: 0 | 1;
   avoid_repeats: 0 | 1;
   fair_bench_rotation: 0 | 1;
+  per_court_queue: 0 | 1;
   started_at: string;
   ended_at: string | null;
   created_at: string;

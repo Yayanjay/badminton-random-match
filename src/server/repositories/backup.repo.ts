@@ -48,7 +48,7 @@ export class BackupRepository {
       this.db.query<BackupSessionRow>(
         `SELECT id, club_id, title, status, format, gender_rule, schedule_mode,
                 court_count, target_score, total_rounds,
-                skill_balancing, avoid_repeats, fair_bench_rotation,
+                skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
                 started_at, ended_at, created_at, updated_at
          FROM sessions ORDER BY created_at ASC, id ASC`,
       ),
@@ -145,9 +145,9 @@ export class BackupRepository {
         sql: `INSERT INTO sessions (
                 id, club_id, title, status, format, gender_rule, schedule_mode,
                 court_count, target_score, total_rounds,
-                skill_balancing, avoid_repeats, fair_bench_rotation,
+                skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
                 started_at, ended_at, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           s.id,
           s.club_id,
@@ -162,6 +162,7 @@ export class BackupRepository {
           s.skill_balancing,
           s.avoid_repeats,
           s.fair_bench_rotation,
+          s.per_court_queue ?? 0,
           s.started_at,
           s.ended_at,
           s.created_at,

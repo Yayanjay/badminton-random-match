@@ -121,6 +121,7 @@ Install only required primitives (`npx shadcn-svelte@latest add button card badg
 | **Overlays** | `Drawer` (mobile `<480px`), `Dialog` (`≥480px`), `AlertDialog` (confirms) | Score entry, Manage players, Add player always use `Drawer` on mobile |
 | **Toggles** | `Switch` + `Label` | Full `min-h-12` tappable row (`48px`), `Switch` hit target padded to `44px` |
 | **Inputs & Pickers** | `Input`, `Textarea`, `Select`, `RadioGroup` | `h-12 text-base` (`16px`), `border-input` |
+| **Overflow Menus** | `ActionMenu` (`MoreVertical`, `position: fixed`, `z-[70]`) | Use whenever ≥2 secondary/row actions exist; `min-h-[44px]` items, `shadow-lg`, `1px` divider before destructive items, auto-flip upward |
 | **Leaderboards** | `Table` | `tabular-nums` right-aligned numbers; hide `GP` `<380px` (tap row to expand) |
 | **Toasts & Loading** | `Sonner` (`svelte-sonner`), `Skeleton` | Bottom-center above `BottomNav`; `aria-live="polite"` |
 
@@ -164,8 +165,12 @@ Legend: **[P]** Public Read-Only · **[H]** Host-Only.
 Sub-navigation under **Players** tab via `Tabs` (`Roster` | `New session`). Public visitors see Roster read-only and an empty state on `New session`.
 
 - **A. Club Roster Manager [P read / H edit]:**
-  - Club selector (`Select` / `Drawer` **[H]** to create/switch club) + search `Input` (`h-12`).
-  - Unified `Card` (`divide-y`): `64px` rows showing Name (`18px/600`), Gender + Skill (`M · Skill 3`), 5-dot skill meter, and **[H]** `MoreVertical` (`44×44px`) action menu (`Edit`, `Archive`, `Delete`).
+  - **Club Selector Bar (`flex items-center gap-2`):** Full-width `Select` (`min-w-0 flex-1`, never truncated by 3 inline buttons) paired with a single `48×48px` button on the right:
+    - **[H] with ≥1 club:** `ActionMenu` (`MoreVertical`, `variant="outline"`) containing: `Share leaderboard` (`Share2`), `Edit club` (`Pencil`), `1px` divider, and `New club` (`Plus`).
+    - **[P] Read-only with club:** Direct `48×48px` `Share2` icon button (never wrap a single action in a 3-dot menu).
+    - **[H] Empty (0 clubs):** Direct `+ New club` button for 1-tap onboarding.
+  - **Search & Archive Row:** `Input` (`h-12 flex-1`) + single `Archive` filter toggle (`44×44px`).
+  - **Roster List (`Card` + `divide-y`):** `64px` rows showing Name (`16px/600`), Gender + 5-dot skill meter, and **[H]** a single `44×44px` ghost `MoreVertical` (`ActionMenu`) trigger on the right containing: `Edit` (`Pencil`), `Archive` / `Unarchive` (`Archive`), `1px` divider, and `Delete` (`Trash2`, `text-destructive hover:bg-danger-soft`, opens `AlertDialog`). Never render 3 inline icons per row.
   - **[H]** Sticky bottom `"Add player"` `Button` → opens `Drawer`: Name (`1–60`), Gender `ToggleGroup` (`Man` | `Woman` | `Not set`), Skill 1–5 chips (`1–2 Beginner`, `3 Intermediate`, `4–5 Advanced`), plus `"Paste many names"` bulk textarea.
 - **B. Session Setup [H] (3-Step Progressive Disclosure, Hick's Law):**
   - Progress indicator: plain text `"Step {n} of 3"` (no decorative progress bars).
@@ -175,9 +180,13 @@ Sub-navigation under **Players** tab via `Tabs` (`Roster` | `New session`). Publ
     - Gender Rule `ToggleGroup` (`Any` | `Mixed` | `Men's` | `Women's`) + helper `"Not enough of one gender? We'll still make a court and warn you."`.
     - Courts stepper (`1–6`, `56×56px` `−` / `+` buttons) + usable courts helper.
     - `Card` (`divide-y`) with `Switch` rows: `Balance skill levels`, `Avoid repeat partners & opponents`, `Fair bench rotation`.
-    - Schedule Mode `RadioGroup` (`64px` cards): `Round by round`, `Full schedule` (shows `Rounds` stepper `1–20`), `Americano` (locks `Avoid repeats` + `Fair bench` ON with `Lock` icon + `"Required for Americano"`).
+    - Schedule Mode `RadioGroup` (`64px` cards, 4 options):
+      1. `Round by round` (`round_by_round`, `perCourtQueue: false`) — `"Make each round when ready."`
+      2. `Court queue` (`round_by_round`, `perCourtQueue: true`) — `"Each court advances on its own as soon as it finishes."` **2+ courts guard:** When `courtCount === 1`, disable this card (`opacity-50 pointer-events-none aria-disabled="true"`) with muted inline helper `"Available for 2+ courts"` / `"Khusus 2+ lapangan"`. If selected at `2+` courts and the Host steps `courtCount` down to `1`, auto-revert cleanly to `Round by round`.
+      3. `Full schedule` (`full_schedule`, shows `Rounds` stepper `1–20`)
+      4. `Americano` (`americano`, locks `Avoid repeats` + `Fair bench` ON with `Lock` icon + `"Required for Americano"`).
     - Target Points `ToggleGroup` (`21` | `30` | `Custom`; relabels to `"Total points per match"` in Americano).
-  - **Step 3 — Review & Start:** Read-only summary `Card` (tap row to jump back), editable `Session title` (`Club + Date`), primary `"Generate first round"` `Button`.
+  - **Step 3 — Review & Start:** Read-only summary `Card` (tap row to jump back; shows `Court queue` when enabled), editable `Session title` (`Club + Date`), primary `"Generate first round"` `Button` (or `"Start session"` when `Court queue` is selected).
 
 ### 4.3 Live Courts Screen
 
@@ -204,6 +213,60 @@ Top-to-bottom order: Top Bar → Session Header → `GENDER_FALLBACK` Alert (whe
   - Americano auto-calculates `Team B = targetScore - Team A` (editable, with `"Allow different total"` toggle).
   - Inline validation: Standard blocks ties (`"Scores can't be tied."`). Sticky `"Save score"` primary button + `"Clear score"` ghost button with confirm when editing.
 
+#### 4.3.1 Per-Court Queue Mode (`perCourtQueue === true`)
+
+When a session uses **Court queue** (`2+` courts), each court runs an independent lifecycle (`Not started` → `Playing` → `Final` → `Next match`) so finishing Court 1 never blocks or collides with Court 2.
+
+- **Screen Structure (375px mobile, top-to-bottom):**
+  1. **Top Bar** (`bg-primary` Host / `bg-card` Read-Only)
+  2. **Session Header:** Title + compact subtitle (`Court queue · Doubles · 2 courts`). **Omit** the global round-strip and global `"Next round"` bar.
+  3. **`GENDER_FALLBACK` Alert** (rendered only when active on a court).
+  4. **Independent Court Cards** (`1` col mobile, `2` col `≥768px`, `12px` gap).
+  5. **Real-Time Waiting (Bench) Recessed Well** (`bg-muted rounded-xl p-3.5`).
+  6. **Collapsible Completed Matches Accordion** (collapsed by default so live courts stay uncluttered).
+  7. **Sticky Host Session Bar** (above `BottomNav`, Host-only): `[ Manage players ]` (`outline`, `h-12`) + `[ End session ]` (`outline` destructive tint, `h-12`, opens `AlertDialog` confirm).
+  8. **`BottomNav`** (`5` tabs).
+
+- **Independent Court Card Anatomy (`Card`, `1px solid border-border`, border-only elevation):**
+  ```text
+  +--------------------------------------------------+
+  | Court 1 · Match #3                  ● Playing    |  <- h-11, border-b
+  +------------------------+------+------------------+
+  | Raka                   |      |            Budi  |
+  |------------------------|  vs  |------------------|  <- 3-col Court-Line Grid
+  | Andi                   |      |            Dery  |
+  +------------------------+------+------------------+
+  | [               Enter score                  ]   |  <- Host footer (>=44px)
+  +--------------------------------------------------+
+  ```
+  - **Card Header (`h-11 px-3.5 border-b`):** Left: `Court {n} · Match #{m}` (`14px/600 tabular-nums`). Right: single quiet status indicator (no pill spam):
+    - `Not started` (`pending`): `text-muted-foreground`
+    - `Playing` (`in_progress`): `6px` `bg-primary` dot + `text-primary font-semibold`
+    - `Final` (`completed`): `Check` (`12px`) + `text-success-foreground font-semibold`
+  - **3 Independent Host Footer States (`px-3.5 py-2.5 border-t border-border`):**
+    1. **`Not started` (`pending`):**
+       - 2-tap player swap is active **only** for players on this `pending` court and the **Waiting** bench. While swap mode is active, players on other `in_progress` courts appear visually locked (`opacity-60 pointer-events-none` with a quiet `Lock` `12px` icon in that court's header) so Host cannot tap a busy court by mistake.
+       - 2-col footer (`grid-cols-2 gap-2`): `[ Reshuffle ]` (`variant="outline"`, `h-11`, `Shuffle` icon) + `[ Start ]` (`variant="default"`, `h-11`, `Play` icon).
+    2. **`Playing` (`in_progress`):**
+       - Swap disabled for this court; tapping a player does not enter swap mode.
+       - Full-width footer: `[ Enter score ]` (`variant="default"`, `h-11`) → opens the Fast Score Entry `Drawer`.
+    3. **`Final` (`completed`):**
+       - Center Net column shows saved score (`21 / 17`) with winning team names and score highlighted in Court Cobalt (`--primary`).
+       - **Zero-bench subtle hint (`freeBench.length === 0`):** Render a non-blocking `12px` muted caption directly above the footer buttons: `"0 waiting · will remix these 4 players"` (or `2` for Singles). `[ Next match ]` remains **enabled**.
+       - **Insufficient free players (`freePool < required`):** Render a quiet warning caption (`text-xs text-warning-foreground`): `"Wait for another court to finish"` (and surface a clear toast if tapped).
+       - 2-col footer (`grid-cols-2 gap-2`): `[ Edit score ]` (`variant="outline"`, `h-11`) + `[ Next match ]` (`variant="default"`, `h-11`, trailing `ArrowRight` `16px`) — 1-tap manual trigger so Host can catch score typos before advancing.
+  - **Read-Only Player View (`!app.isHost`):** Renders all independent Court Cards (`Court {n} · Match #{m}`, live status, scores, winner highlight), the live **Waiting** bench, and the **Completed matches** accordion — with zero Host footer buttons or sticky Host session bar in the DOM.
+
+- **Real-Time Waiting (Bench) Well:**
+  - Lists every `active` session player not currently assigned to an uncompleted (`pending` or `in_progress`) court, including late joiners added via **Manage players** immediately.
+  - Header: `Waiting ({n})`. Empty state: `"Everyone is playing"`.
+  - When Host is swapping a player from a `pending` court, each waiting chip (`min-h-[44px] bg-card border border-border rounded-lg`) is a direct tap-2 swap target.
+  - Inside **Manage players** (`Drawer`), the helper note adapts to `"Applies on each court's next match."`.
+
+- **Collapsible Completed Matches Accordion (`Card` below Waiting bench):**
+  - Collapsed by default (`min-h-[48px]` trigger: `"Completed matches ({n})"` + `ChevronDown`) to keep live courts scannable.
+  - Expanded rows (`divide-y`, `min-h-[56px]`) show `Court {n} · Match #{m}`, `Team A  21–17  Team B` (`tabular-nums`, winner in `text-primary`), newest first. Host can tap a row to edit a past score if needed.
+
 ### 4.4 Live Session Leaderboard **[P]**
 
 - `Tabs` switch: `This session` | `All-time`.
@@ -217,7 +280,7 @@ Top-to-bottom order: Top Bar → Session Header → `GENDER_FALLBACK` Alert (whe
 - `Tabs`: `Sessions` | `All-time ranking`.
 - Sticky filter row (`44px` chips): Club `Select` (`All clubs`) + Format `ToggleGroup` (`All` | `Doubles` | `Singles`) + `"Reset"` link.
 - **Sessions `Card`:** `72px` rows with title, metadata (`14 Dec 2026 · Doubles · Mixed · 12 players`), mode `Badge`, optional `Paid 9/12` `Badge` (only if expense exists), and `ChevronRight`. `"Load more"` button (`20/page`).
-- **Session Detail (drill-down, no `BottomNav`):** Summary `Card`, Leaderboard `Table`, Rounds accordion, `"Cost split"` link, and **[H]** `"Delete session"` (`destructive` + `AlertDialog`).
+- **Session Detail (drill-down, no `BottomNav`):** Summary `Card`, Leaderboard `Table`, Rounds accordion (for `perCourtQueue` sessions, renders a **Matches** list labeled `Court {n} · Match #{m}` with an optional compact `All courts | Court 1 | Court 2…` filter strip so players can scan chronologically or by court), `"Cost split"` link, and **[H]** `"Delete session"` (`destructive` + `AlertDialog`).
 - **All-Time Ranking:** Same `Table` + `Sessions` column. Footnotes: `"Americano sessions count wins and point diff."` and `"Only players linked to the club roster are counted."`.
 
 ### 4.6 Court & Shuttlecock Cost Splitter (Drill-Down, No `BottomNav`)
@@ -331,6 +394,9 @@ Keep keys flat and dotted. Use `{placeholders}` and `Intl.DateTimeFormat` / `Int
 | `setup.required_americano` | Required for Americano | Wajib untuk Americano |
 | `mode.round` | Round by round | Ronde bertahap |
 | `mode.round_desc` | Make each round when ready. | Buat tiap ronde saat siap. |
+| `mode.court_queue` | Court queue | Antrean lapangan |
+| `mode.court_queue_desc` | Each court advances on its own when finished. | Tiap lapangan lanjut sendiri begitu selesai. |
+| `mode.court_queue_disabled` | Available for 2+ courts | Khusus 2+ lapangan |
 | `mode.full` | Full schedule | Jadwal penuh |
 | `mode.full_desc` | Make all rounds now. | Buat semua ronde sekarang. |
 | `mode.americano` | Americano | Americano |
@@ -361,7 +427,16 @@ Keep keys flat and dotted. Use `{placeholders}` and `Intl.DateTimeFormat` / `Int
 | `live.reshuffle_confirm` | Reshuffling will undo your manual swaps. Continue? | Acak ulang akan membatalkan tukar manual. Lanjutkan? |
 | `live.reshuffled` | Shuffled | Diacak ulang |
 | `live.start` | Start round | Mulai ronde |
+| `live.start_match` | Start | Mulai |
 | `live.next` | Next round | Ronde berikutnya |
+| `live.next_match` | Next match | Match berikutnya |
+| `live.match_num` | Match #{n} | Match #{n} |
+| `live.zero_bench_hint` | 0 waiting · will remix these {n} players | 0 menunggu · acak ulang {n} pemain ini |
+| `live.wait_court_hint` | Wait for another court to finish | Tunggu lapangan lain selesai |
+| `live.swap_locked_court` | Playing — locked | Sedang main — terkunci |
+| `live.completed_matches` | Completed matches ({n}) | Match selesai ({n}) |
+| `live.end_session` | End session | Akhiri sesi |
+| `live.end_session_confirm` | End this session? Completed scores are kept in History. | Akhiri sesi ini? Skor yang sudah selesai tetap tersimpan di Riwayat. |
 | `live.need_scores` | Enter all scores first | Isi semua skor dulu |
 | `live.swap_hint` | Tap a player, then another to swap. | Ketuk satu pemain, lalu pemain lain untuk menukar. |
 | `live.swapping` | Swapping {name}… | Menukar {name}… |
@@ -388,6 +463,7 @@ Keep keys flat and dotted. Use `{placeholders}` and `Intl.DateTimeFormat` / `Int
 | `players.add_late` | Add late player | Tambah pemain telat |
 | `players.late_info` | Joins the next round, plays soon. | Ikut di ronde berikutnya, langsung main. |
 | `players.applies_next` | Applies from the next round. | Berlaku mulai ronde berikutnya. |
+| `players.applies_next_match` | Applies on each court's next match. | Berlaku di match berikutnya tiap lapangan. |
 | `players.rebuild` | Rebuild this round now | Susun ulang ronde ini sekarang |
 | `players.new_guest` | New guest | Tamu baru |
 | `score.title` | Score | Skor |
@@ -416,6 +492,8 @@ Keep keys flat and dotted. Use `{placeholders}` and `Intl.DateTimeFormat` / `Int
 | `hist.all_clubs` / `hist.all` | All clubs / All | Semua klub / Semua |
 | `hist.empty` | No past sessions yet. | Belum ada riwayat sesi. |
 | `hist.rounds` | Rounds | Ronde |
+| `hist.matches` | Matches | Pertandingan |
+| `hist.all_courts` | All courts | Semua lapangan |
 | `hist.delete` | Delete session | Hapus sesi |
 | `hist.delete_confirm` | Delete this session and all its scores? This can't be undone. | Hapus sesi ini beserta semua skornya? Tidak bisa dibatalkan. |
 | `cost.title` | Cost split | Patungan biaya |

@@ -1,5 +1,7 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import {
+  computeBusyPlayerIds,
+  generateCourtMatch,
   generateFullSchedule,
   generateNextRound,
 } from '../../shared/matchmaking/engine.js';
@@ -68,6 +70,13 @@ export function createRoundsRoutes(deps: {
     const session = await deps.sessionsRepo.getSessionById(sessionId);
     if (!session) {
       throw new AppError(404, 'NOT_FOUND', 'Session not found.');
+    }
+    if (session.perCourtQueue) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'This session uses per-court queue mode. Use POST /api/sessions/:id/courts/:courtNumber/next instead.',
+      );
     }
     if (session.status === 'completed') {
       throw new AppError(409, 'ROUND_ALREADY_STARTED', 'Cannot generate rounds for a completed session.');
@@ -159,6 +168,112 @@ export function createRoundsRoutes(deps: {
     return c.json({ round: created[0] }, 201);
   });
 
+  // Host POST /api/sessions/:id/courts/:courtNumber/next (Per-Court Queue Mode)
+  routes.post('/sessions/:id/courts/:courtNumber/next', deps.hostGuard, async (c) => {
+    const sessionId = c.req.param('id');
+    const rawCourtNumber = c.req.param('courtNumber');
+
+    const session = await deps.sessionsRepo.getSessionById(sessionId);
+    if (!session) {
+      throw new AppError(404, 'NOT_FOUND', 'Session not found.');
+    }
+    if (!session.perCourtQueue) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Per-court queue mode is not enabled for this session.',
+      );
+    }
+    if (session.status === 'completed') {
+      throw new AppError(
+        409,
+        'ROUND_ALREADY_STARTED',
+        'Cannot generate court matches for a completed session.',
+      );
+    }
+
+    if (!/^\d+$/.test(rawCourtNumber)) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        `courtNumber must be an integer between 1 and ${session.courtCount}.`,
+        { field: 'courtNumber' },
+      );
+    }
+    const courtNumber = Number(rawCourtNumber);
+    if (!Number.isInteger(courtNumber) || courtNumber < 1 || courtNumber > session.courtCount) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        `courtNumber must be an integer between 1 and ${session.courtCount}.`,
+        { field: 'courtNumber' },
+      );
+    }
+
+    const [players, existingRounds] = await Promise.all([
+      deps.sessionsRepo.listSessionPlayers(sessionId),
+      deps.roundsRepo.listRoundsForSession(sessionId),
+    ]);
+
+    let latestForCourt: RoundDto | null = null;
+    for (const r of existingRounds) {
+      if (r.matches.some((m) => m.courtNumber === courtNumber)) {
+        latestForCourt = r;
+      }
+    }
+
+    if (latestForCourt && latestForCourt.status !== 'completed') {
+      throw new AppError(
+        409,
+        'ROUND_ALREADY_STARTED',
+        `Court ${courtNumber} already has an active match that is not completed.`,
+      );
+    }
+
+    const nextRoundNumber =
+      existingRounds.length > 0
+        ? Math.max(...existingRounds.map((r) => r.roundNumber)) + 1
+        : 1;
+
+    const mmPlayers: MatchmakingPlayer[] = players.map((p) => ({
+      id: p.id,
+      gender: p.gender,
+      skillLevel: p.skillLevel,
+      status: p.status,
+      joinRound: p.joinRound,
+      joinPlayOffset: p.joinPlayOffset,
+    }));
+
+    const mmConfig: MatchmakingConfig = {
+      format: session.format,
+      genderRule: session.genderRule,
+      scheduleMode: session.scheduleMode,
+      courtCount: session.courtCount,
+      skillBalancing: session.rules.skillBalancing,
+      avoidRepeats: session.rules.avoidRepeats,
+      fairBenchRotation: session.rules.fairBenchRotation,
+    };
+
+    const generated = generateCourtMatch({
+      sessionId,
+      targetCourtNumber: courtNumber,
+      nextRoundNumber,
+      reshuffleNonce: 0,
+      players: mmPlayers,
+      config: mmConfig,
+      allRounds: existingRounds,
+    });
+
+    const created = await deps.roundsRepo.persistGeneratedRounds(
+      sessionId,
+      [generated],
+      [],
+      deps.nowIso(),
+    );
+
+    return c.json({ round: created[0], freeBench: created[0].bench }, 201);
+  });
+
   // Host POST /api/sessions/:id/rounds/:roundId/start (PM Alignment B)
   routes.post('/sessions/:id/rounds/:roundId/start', deps.hostGuard, async (c) => {
     const sessionId = c.req.param('id');
@@ -201,10 +316,6 @@ export function createRoundsRoutes(deps: {
       deps.roundsRepo.listRoundsForSession(sessionId),
     ]);
 
-    const priorRounds = allRounds
-      .filter((r) => r.roundNumber < round.roundNumber)
-      .map(toHistoricalRound);
-
     const mmPlayers: MatchmakingPlayer[] = players.map((p) => ({
       id: p.id,
       gender: p.gender,
@@ -225,14 +336,36 @@ export function createRoundsRoutes(deps: {
     };
 
     const nextNonce = round.reshuffleNonce + 1;
-    const generated = generateNextRound({
-      sessionId,
-      roundNumber: round.roundNumber,
-      reshuffleNonce: nextNonce,
-      players: mmPlayers,
-      config: mmConfig,
-      priorRounds,
-    });
+    let generated;
+    if (session.perCourtQueue) {
+      const targetMatch = round.matches[0];
+      if (!targetMatch) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Round has no court match to reshuffle.');
+      }
+      generated = generateCourtMatch({
+        sessionId,
+        targetCourtNumber: targetMatch.courtNumber,
+        nextRoundNumber: round.roundNumber,
+        reshuffleNonce: nextNonce,
+        players: mmPlayers,
+        config: mmConfig,
+        allRounds,
+        excludeRoundId: round.id,
+      });
+    } else {
+      const priorRounds = allRounds
+        .filter((r) => r.roundNumber < round.roundNumber)
+        .map(toHistoricalRound);
+
+      generated = generateNextRound({
+        sessionId,
+        roundNumber: round.roundNumber,
+        reshuffleNonce: nextNonce,
+        players: mmPlayers,
+        config: mmConfig,
+        priorRounds,
+      });
+    }
 
     const updated = await deps.roundsRepo.replaceRoundAssignments(
       sessionId,
@@ -261,7 +394,13 @@ export function createRoundsRoutes(deps: {
 
     assertRoundIsPending(round);
 
-    const players = await deps.sessionsRepo.listSessionPlayers(sessionId);
+    const [players, allRounds] = await Promise.all([
+      deps.sessionsRepo.listSessionPlayers(sessionId),
+      session.perCourtQueue
+        ? deps.roundsRepo.listRoundsForSession(sessionId)
+        : Promise.resolve([] as RoundDto[]),
+    ]);
+
     const playerMap = new Map<string, MatchmakingPlayer>();
     for (const p of players) {
       playerMap.set(p.id, {
@@ -274,13 +413,40 @@ export function createRoundsRoutes(deps: {
       });
     }
 
+    let swapBench = round.bench;
+    if (session.perCourtQueue) {
+      const busyPlayerIds = computeBusyPlayerIds(allRounds, round.id);
+      if (busyPlayerIds.has(playerAId) || busyPlayerIds.has(playerBId)) {
+        throw new AppError(
+          409,
+          'ROUND_ALREADY_STARTED',
+          'Cannot swap a player who is currently assigned to another active court.',
+        );
+      }
+
+      const thisRoundPlayerIds = new Set<string>();
+      for (const m of round.matches) {
+        for (const id of m.teamA) thisRoundPlayerIds.add(id);
+        for (const id of m.teamB) thisRoundPlayerIds.add(id);
+      }
+
+      swapBench = players
+        .filter(
+          (p) =>
+            p.status === 'active' &&
+            !busyPlayerIds.has(p.id) &&
+            !thisRoundPlayerIds.has(p.id),
+        )
+        .map((p) => p.id);
+    }
+
     const swapped = applyPlayerSwap({
       matches: round.matches.map((m) => ({
         courtNumber: m.courtNumber,
         teamA: m.teamA,
         teamB: m.teamB,
       })),
-      bench: round.bench,
+      bench: swapBench,
       playerAId,
       playerBId,
       playerMap,

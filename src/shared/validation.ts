@@ -289,6 +289,14 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
     return val;
   };
 
+  const perCourtQueue = parseBool(body.perCourtQueue, false, 'perCourtQueue');
+  if (perCourtQueue && (scheduleMode !== 'round_by_round' || body.courtCount < 2)) {
+    failValidation(
+      'perCourtQueue is only supported when scheduleMode is "round_by_round" and courtCount >= 2.',
+      { field: 'perCourtQueue' },
+    );
+  }
+
   const skillBalancing = parseBool(body.skillBalancing, true, 'skillBalancing');
   let avoidRepeats = parseBool(body.avoidRepeats, true, 'avoidRepeats');
   let fairBenchRotation = parseBool(body.fairBenchRotation, true, 'fairBenchRotation');
@@ -307,7 +315,11 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
   }
   const players = body.players.map((p, idx) => validateSessionPlayerSeed(p, idx));
 
-  const generateFirstRound = parseBool(body.generateFirstRound, false, 'generateFirstRound');
+  const generateFirstRound = parseBool(
+    body.generateFirstRound,
+    perCourtQueue,
+    'generateFirstRound',
+  );
 
   return {
     clubId,
@@ -318,6 +330,7 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
     courtCount: body.courtCount,
     targetScore,
     totalRounds,
+    perCourtQueue,
     skillBalancing,
     avoidRepeats,
     fairBenchRotation,
@@ -328,6 +341,11 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
 
 export function validateUpdateSession(body: unknown): UpdateSessionInput {
   if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  if (body.perCourtQueue !== undefined) {
+    failValidation('perCourtQueue cannot be modified after session creation.', {
+      field: 'perCourtQueue',
+    });
+  }
   const out: UpdateSessionInput = {};
 
   if (body.title !== undefined) {
@@ -756,6 +774,8 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
     if (club_id !== null && !clubIds.has(club_id)) {
       failBackup(`${ctx}.club_id references unknown club: ${club_id}`);
     }
+    const per_court_queue: 0 | 1 =
+      r.per_court_queue === undefined ? 0 : reqBool01(r, 'per_court_queue', ctx);
     return {
       id,
       club_id,
@@ -770,6 +790,7 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       skill_balancing: reqBool01(r, 'skill_balancing', ctx),
       avoid_repeats: reqBool01(r, 'avoid_repeats', ctx),
       fair_bench_rotation: reqBool01(r, 'fair_bench_rotation', ctx),
+      per_court_queue,
       started_at: reqStr(r, 'started_at', ctx, 1, 64),
       ended_at: optStr(r, 'ended_at', ctx, 64),
       created_at: reqStr(r, 'created_at', ctx, 1, 64),

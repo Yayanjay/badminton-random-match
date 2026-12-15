@@ -74,9 +74,10 @@
     }
   }
 
-  function modeLabel(mode: SessionListItemDto['scheduleMode']): string {
-    if (mode === 'americano') return t('mode.americano');
-    if (mode === 'full_schedule') return t('mode.full');
+  function modeLabel(s: SessionListItemDto): string {
+    if (s.perCourtQueue) return t('mode.court_queue');
+    if (s.scheduleMode === 'americano') return t('mode.americano');
+    if (s.scheduleMode === 'full_schedule') return t('mode.full');
     return t('mode.round');
   }
 </script>
@@ -130,7 +131,7 @@
             </p>
             <div class="mt-2 flex flex-wrap items-center gap-1.5">
               <Badge variant={s.status === 'active' ? 'default' : 'secondary'}>
-                {modeLabel(s.scheduleMode)}
+                {modeLabel(s)}
               </Badge>
               {#if s.hasExpense}
                 <Badge

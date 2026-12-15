@@ -24,6 +24,7 @@
     SessionFormat,
     SessionPlayerSeedInput,
   } from '$shared/types';
+  import ActionMenu from '$lib/components/ui/ActionMenu.svelte';
   import Alert from '$lib/components/ui/Alert.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -90,6 +91,7 @@
   let avoidRepeats = $state(true);
   let fairBenchRotation = $state(true);
   let scheduleMode = $state<ScheduleMode>('round_by_round');
+  let perCourtQueue = $state(false);
   let totalRounds = $state(6);
   let targetPreset = $state<'21' | '30' | 'custom'>('21');
   let customTargetScore = $state(21);
@@ -135,6 +137,13 @@
   const maxPossibleCourts = $derived(Math.min(6, Math.floor(totalSelectedCount / perCourtPlayers)));
   const usableCourts = $derived(Math.min(courtCount, maxPossibleCourts));
   const minPlayersNeeded = $derived(format === 'doubles' ? 4 : 2);
+  const canUseCourtQueue = $derived(courtCount >= 2 && usableCourts >= 2);
+
+  $effect(() => {
+    if (perCourtQueue && !canUseCourtQueue) {
+      perCourtQueue = false;
+    }
+  });
 
   const resolvedTargetScore = $derived(
     targetPreset === '21' ? 21 : targetPreset === '30' ? 30 : Math.max(1, customTargetScore || 21),
@@ -400,6 +409,7 @@
         courtCount,
         targetScore: resolvedTargetScore,
         totalRounds: scheduleMode === 'full_schedule' ? totalRounds : null,
+        perCourtQueue: scheduleMode === 'round_by_round' && canUseCourtQueue ? perCourtQueue : false,
         skillBalancing,
         avoidRepeats: scheduleMode === 'americano' ? true : avoidRepeats,
         fairBenchRotation: scheduleMode === 'americano' ? true : fairBenchRotation,
@@ -409,6 +419,7 @@
 
       app.setActiveSnapshot(snapshot);
       setupStep = 1;
+      perCourtQueue = false;
       clearSelection();
       sessionTitle = '';
       app.navigate('/');
@@ -449,7 +460,33 @@
         </div>
       {/if}
 
-      {#if selectedClub}
+      {#if app.isHost && selectedClub}
+        <ActionMenu
+          variant="outline"
+          ariaLabel={t('roster.club_actions')}
+          items={[
+            {
+              id: 'share',
+              label: t('lb.share_leaderboard'),
+              icon: Share2,
+              onclick: () => void copySelectedClubLeaderboardLink(),
+            },
+            {
+              id: 'edit',
+              label: t('roster.edit_club'),
+              icon: Pencil,
+              onclick: openEditClub,
+            },
+            {
+              id: 'new',
+              label: t('roster.new_club'),
+              icon: Plus,
+              dividerBefore: true,
+              onclick: openCreateClub,
+            },
+          ]}
+        />
+      {:else if !app.isHost && selectedClub}
         <Button
           variant="outline"
           size="icon"
@@ -460,21 +497,7 @@
         >
           <Share2 size={17} strokeWidth={1.75} />
         </Button>
-      {/if}
-
-      {#if app.isHost}
-        {#if selectedClub}
-          <Button
-            variant="outline"
-            size="icon"
-            class="h-12 w-12 shrink-0"
-            aria-label={t('roster.edit_club')}
-            title={t('roster.edit_club')}
-            onclick={openEditClub}
-          >
-            <Pencil size={17} strokeWidth={1.75} />
-          </Button>
-        {/if}
+      {:else if app.isHost}
         <Button variant="outline" size="sm" class="h-12 shrink-0" onclick={openCreateClub}>
           <Plus size={16} />
           <span>{t('roster.new_club')}</span>
@@ -536,32 +559,32 @@
               </div>
 
               {#if app.isHost}
-                <div class="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    aria-label={t('common.edit')}
-                    class="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-                    onclick={() => openEditPlayer(player)}
-                  >
-                    <Pencil size={17} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={player.isArchived ? t('roster.unarchive') : t('roster.archive')}
-                    class="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-                    onclick={() => void toggleArchivePlayer(player)}
-                  >
-                    <Archive size={17} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={t('common.delete')}
-                    class="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-danger-soft hover:text-destructive"
-                    onclick={() => (deletingPlayer = player)}
-                  >
-                    <Trash2 size={17} />
-                  </button>
-                </div>
+                <ActionMenu
+                  variant="ghost"
+                  ariaLabel={t('roster.player_actions')}
+                  items={[
+                    {
+                      id: 'edit',
+                      label: t('common.edit'),
+                      icon: Pencil,
+                      onclick: () => openEditPlayer(player),
+                    },
+                    {
+                      id: 'archive',
+                      label: player.isArchived ? t('roster.unarchive') : t('roster.archive'),
+                      icon: Archive,
+                      onclick: () => void toggleArchivePlayer(player),
+                    },
+                    {
+                      id: 'delete',
+                      label: t('common.delete'),
+                      icon: Trash2,
+                      destructive: true,
+                      dividerBefore: true,
+                      onclick: () => (deletingPlayer = player),
+                    },
+                  ]}
+                />
               {/if}
             </div>
           {/each}
@@ -765,21 +788,37 @@
             <span class="text-sm font-semibold text-foreground">{t('setup.schedule_mode')}</span>
             <div class="space-y-2">
               {#each [
-                { id: 'round_by_round', title: t('mode.round'), desc: t('mode.round_desc') },
-                { id: 'full_schedule', title: t('mode.full'), desc: t('mode.full_desc') },
-                { id: 'americano', title: t('mode.americano'), desc: t('mode.americano_desc') },
+                { id: 'round_by_round', title: t('mode.round'), desc: t('mode.round_desc'), disabled: false },
+                { id: 'court_queue', title: t('mode.court_queue'), desc: t('mode.court_queue_desc'), disabled: !canUseCourtQueue },
+                { id: 'full_schedule', title: t('mode.full'), desc: t('mode.full_desc'), disabled: false },
+                { id: 'americano', title: t('mode.americano'), desc: t('mode.americano_desc'), disabled: false },
               ] as m (m.id)}
-                {@const active = scheduleMode === m.id}
+                {@const active =
+                  m.id === 'court_queue'
+                    ? scheduleMode === 'round_by_round' && perCourtQueue
+                    : m.id === 'round_by_round'
+                      ? scheduleMode === 'round_by_round' && !perCourtQueue
+                      : scheduleMode === m.id}
                 <button
                   type="button"
+                  disabled={m.disabled}
+                  aria-disabled={m.disabled ? 'true' : undefined}
                   class={cn(
-                    'flex min-h-16 w-full items-center justify-between rounded-lg border px-4 py-3 text-left transition-colors',
+                    'flex min-h-16 w-full items-center justify-between gap-3 rounded-lg border px-4 py-3 text-left transition-colors',
+                    m.disabled && 'pointer-events-none opacity-50',
                     active
                       ? 'border-primary bg-primary-soft/60'
                       : 'border-border bg-card hover:bg-muted/40',
                   )}
                   onclick={() => {
-                    scheduleMode = m.id as ScheduleMode;
+                    if (m.disabled) return;
+                    if (m.id === 'court_queue') {
+                      scheduleMode = 'round_by_round';
+                      perCourtQueue = true;
+                    } else {
+                      scheduleMode = m.id as ScheduleMode;
+                      perCourtQueue = false;
+                    }
                     if (m.id === 'americano') {
                       avoidRepeats = true;
                       fairBenchRotation = true;
@@ -790,13 +829,18 @@
                     }
                   }}
                 >
-                  <div>
+                  <div class="min-w-0">
                     <p class="text-sm font-semibold text-foreground">{m.title}</p>
                     <p class="text-xs text-muted-foreground">{m.desc}</p>
+                    {#if m.id === 'court_queue' && m.disabled}
+                      <p class="mt-0.5 text-xs font-medium text-muted-foreground">
+                        {t('mode.court_queue_disabled')}
+                      </p>
+                    {/if}
                   </div>
                   <span
                     class={cn(
-                      'h-5 w-5 rounded-full border-2',
+                      'h-5 w-5 shrink-0 rounded-full border-2',
                       active ? 'border-primary bg-primary' : 'border-input',
                     )}
                   ></span>
@@ -958,11 +1002,13 @@
             >
               <span class="text-sm text-muted-foreground">{t('setup.schedule_mode')}</span>
               <span class="text-sm font-semibold text-foreground">
-                {scheduleMode === 'round_by_round'
-                  ? t('mode.round')
-                  : scheduleMode === 'full_schedule'
-                    ? `${t('mode.full')} (${totalRounds})`
-                    : t('mode.americano')}
+                {perCourtQueue
+                  ? t('mode.court_queue')
+                  : scheduleMode === 'round_by_round'
+                    ? t('mode.round')
+                    : scheduleMode === 'full_schedule'
+                      ? `${t('mode.full')} (${totalRounds})`
+                      : t('mode.americano')}
                 · {resolvedTargetScore} pts
               </span>
             </button>
@@ -973,9 +1019,11 @@
               {t('common.back')}
             </Button>
             <Button disabled={busy} onclick={() => void createAndStartSession()}>
-              {scheduleMode === 'full_schedule'
-                ? t('setup.generate_schedule')
-                : t('setup.generate')}
+              {perCourtQueue
+                ? t('setup.start_session')
+                : scheduleMode === 'full_schedule'
+                  ? t('setup.generate_schedule')
+                  : t('setup.generate')}
             </Button>
           </div>
         </div>

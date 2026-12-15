@@ -266,6 +266,15 @@ export const api = {
       method: 'POST',
     });
   },
+  nextCourtMatch(
+    sessionId: string,
+    courtNumber: number,
+  ): Promise<{ round: RoundDto; freeBench: string[] }> {
+    return request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/courts/${encodeURIComponent(String(courtNumber))}/next`,
+      { method: 'POST' },
+    );
+  },
   startRound(sessionId: string, roundId: string): Promise<{ round: RoundDto }> {
     return request(
       `/api/sessions/${encodeURIComponent(sessionId)}/rounds/${encodeURIComponent(roundId)}/start`,

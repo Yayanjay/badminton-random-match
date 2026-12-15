@@ -2,9 +2,11 @@ import {
   AppError,
   type GeneratedMatch,
   type GeneratedRound,
+  type HistoricalMatch,
   type HistoricalRound,
   type MatchmakingConfig,
   type MatchmakingPlayer,
+  type RoundStatus,
 } from '../types.js';
 import { hashSeed, mulberry32, shuffleInPlace } from './prng.js';
 import {
@@ -360,4 +362,329 @@ export function generateFullSchedule(params: GenerateFullScheduleParams): Genera
   }
 
   return generated;
+}
+
+export interface CourtQueueRoundHistory {
+  id: string;
+  roundNumber: number;
+  status: RoundStatus;
+  matches: HistoricalMatch[];
+  bench: string[];
+}
+
+export interface GenerateCourtMatchParams {
+  sessionId: string;
+  targetCourtNumber: number;
+  nextRoundNumber: number;
+  reshuffleNonce: number;
+  players: readonly MatchmakingPlayer[];
+  config: MatchmakingConfig;
+  allRounds: readonly CourtQueueRoundHistory[];
+  excludeRoundId?: string;
+}
+
+/**
+ * Computes the set of session_player IDs currently locked on any non-completed
+ * ('pending' or 'in_progress') court, optionally excluding one round (e.g.
+ * when reshuffling or swapping a 'pending' court).
+ */
+export function computeBusyPlayerIds(
+  rounds: readonly CourtQueueRoundHistory[],
+  excludeRoundId?: string,
+): Set<string> {
+  const busy = new Set<string>();
+  for (const round of rounds) {
+    if (round.status === 'completed') continue;
+    if (excludeRoundId !== undefined && round.id === excludeRoundId) continue;
+    for (const match of round.matches) {
+      for (const id of match.teamA) busy.add(id);
+      for (const id of match.teamB) busy.add(id);
+    }
+  }
+  return busy;
+}
+
+/**
+ * Pure, deterministic single-court match generator for Per-Court Queue Mode
+ * (ARCHITECTURE.md Section 11.4).
+ */
+export function generateCourtMatch(params: GenerateCourtMatchParams): GeneratedRound {
+  const {
+    sessionId,
+    targetCourtNumber,
+    nextRoundNumber,
+    reshuffleNonce,
+    players,
+    config,
+    allRounds,
+    excludeRoundId,
+  } = params;
+
+  // 1. Compute busyPlayerIds from all other non-completed rounds
+  const busyPlayerIds = computeBusyPlayerIds(allRounds, excludeRoundId);
+
+  // 2. Compute freePool & capacity check
+  const active = players
+    .filter((p) => p.status === 'active')
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const freePool = active.filter((p) => !busyPlayerIds.has(p.id));
+  const slotsNeeded = config.format === 'singles' ? 2 : 4;
+
+  if (freePool.length < slotsNeeded) {
+    throw new AppError(
+      400,
+      'INSUFFICIENT_PLAYERS',
+      'Not enough free players available for this court.',
+      { required: slotsNeeded, active: freePool.length },
+    );
+  }
+
+  // 3. Build history from prior rounds (excluding excludeRoundId when reshuffling)
+  const relevantRounds = allRounds
+    .filter((r) => excludeRoundId === undefined || r.id !== excludeRoundId)
+    .sort((a, b) => a.roundNumber - b.roundNumber);
+
+  const actualGamesPlayed = new Map<string, number>();
+  const consecutiveSitOuts = new Map<string, number>();
+  const partnerCounts = new Map<string, number>();
+  const lastRoundPartners = new Set<string>();
+  const opponentCounts = new Map<string, number>();
+  const lastRoundOpponents = new Set<string>();
+
+  for (const p of players) {
+    actualGamesPlayed.set(p.id, 0);
+    consecutiveSitOuts.set(p.id, 0);
+  }
+
+  let lastCompletedMatchOnCourt: HistoricalMatch | null = null;
+  const lastCompletedMatchByPlayer = new Map<
+    string,
+    { roundNumber: number; match: HistoricalMatch }
+  >();
+
+  for (const round of relevantRounds) {
+    for (const match of round.matches) {
+      // Count all prior completed matches plus any currently active match
+      for (const id of match.teamA) {
+        actualGamesPlayed.set(id, (actualGamesPlayed.get(id) ?? 0) + 1);
+      }
+      for (const id of match.teamB) {
+        actualGamesPlayed.set(id, (actualGamesPlayed.get(id) ?? 0) + 1);
+      }
+
+      if (round.status === 'completed') {
+        if (match.courtNumber === targetCourtNumber) {
+          lastCompletedMatchOnCourt = match;
+        }
+
+        if (match.teamA.length === 2) {
+          const key = pairKey(match.teamA[0], match.teamA[1]);
+          partnerCounts.set(key, (partnerCounts.get(key) ?? 0) + 1);
+        }
+        if (match.teamB.length === 2) {
+          const key = pairKey(match.teamB[0], match.teamB[1]);
+          partnerCounts.set(key, (partnerCounts.get(key) ?? 0) + 1);
+        }
+
+        for (const a of match.teamA) {
+          lastCompletedMatchByPlayer.set(a, { roundNumber: round.roundNumber, match });
+          for (const b of match.teamB) {
+            const key = pairKey(a, b);
+            opponentCounts.set(key, (opponentCounts.get(key) ?? 0) + 1);
+          }
+        }
+        for (const b of match.teamB) {
+          lastCompletedMatchByPlayer.set(b, { roundNumber: round.roundNumber, match });
+        }
+      }
+    }
+  }
+
+  // Seed lastRoundPartners and lastRoundOpponents from each player's most recent completed match
+  // and explicitly from targetCourtNumber's just-completed match (ensuring 0-bench partner remix).
+  const seedRecentFromMatch = (match: HistoricalMatch) => {
+    if (match.teamA.length === 2) {
+      lastRoundPartners.add(pairKey(match.teamA[0], match.teamA[1]));
+    }
+    if (match.teamB.length === 2) {
+      lastRoundPartners.add(pairKey(match.teamB[0], match.teamB[1]));
+    }
+    for (const a of match.teamA) {
+      for (const b of match.teamB) {
+        lastRoundOpponents.add(pairKey(a, b));
+      }
+    }
+  };
+
+  if (lastCompletedMatchOnCourt !== null) {
+    seedRecentFromMatch(lastCompletedMatchOnCourt);
+  }
+
+  const seenRecentMatches = new Set<HistoricalMatch>();
+  for (const p of freePool) {
+    const entry = lastCompletedMatchByPlayer.get(p.id);
+    if (!entry || seenRecentMatches.has(entry.match)) continue;
+    seenRecentMatches.add(entry.match);
+    const m = entry.match;
+    if (
+      m.teamA.length === 2 &&
+      lastCompletedMatchByPlayer.get(m.teamA[0])?.match === m &&
+      lastCompletedMatchByPlayer.get(m.teamA[1])?.match === m
+    ) {
+      lastRoundPartners.add(pairKey(m.teamA[0], m.teamA[1]));
+    }
+    if (
+      m.teamB.length === 2 &&
+      lastCompletedMatchByPlayer.get(m.teamB[0])?.match === m &&
+      lastCompletedMatchByPlayer.get(m.teamB[1])?.match === m
+    ) {
+      lastRoundPartners.add(pairKey(m.teamB[0], m.teamB[1]));
+    }
+    for (const a of m.teamA) {
+      for (const b of m.teamB) {
+        if (
+          lastCompletedMatchByPlayer.get(a)?.match === m &&
+          lastCompletedMatchByPlayer.get(b)?.match === m
+        ) {
+          lastRoundOpponents.add(pairKey(a, b));
+        }
+      }
+    }
+  }
+
+  const history: MatchmakingHistory = {
+    actualGamesPlayed,
+    consecutiveSitOuts,
+    partnerCounts,
+    lastRoundPartners,
+    opponentCounts,
+    lastRoundOpponents,
+  };
+
+  // justFinishedIds is empty when reshuffling a 'pending' court
+  const justFinishedIds = new Set<string>();
+  if (excludeRoundId === undefined && lastCompletedMatchOnCourt !== null) {
+    for (const id of lastCompletedMatchOnCourt.teamA) justFinishedIds.add(id);
+    for (const id of lastCompletedMatchOnCourt.teamB) justFinishedIds.add(id);
+  }
+
+  const currentFreeBenchIds = new Set<string>();
+  for (const p of freePool) {
+    if (!justFinishedIds.has(p.id)) {
+      currentFreeBenchIds.add(p.id);
+    }
+  }
+
+  const effectiveConfig: MatchmakingConfig =
+    config.scheduleMode === 'americano'
+      ? { ...config, avoidRepeats: true, fairBenchRotation: true }
+      : config;
+
+  const seed = hashSeed(
+    `${sessionId}:court:${targetCourtNumber}:r:${nextRoundNumber}:n:${reshuffleNonce}`,
+  );
+  const rand = mulberry32(seed);
+
+  // 4. Select top slotsNeeded players from freePool
+  let playing: MatchmakingPlayer[];
+  let benchPlayers: MatchmakingPlayer[];
+
+  if (effectiveConfig.fairBenchRotation) {
+    const tieBreakers = new Map<string, number>();
+    for (const p of freePool) {
+      tieBreakers.set(p.id, rand());
+    }
+
+    const ranked = [...freePool].sort((a, b) => {
+      const benchA = currentFreeBenchIds.has(a.id) ? 1 : 0;
+      const benchB = currentFreeBenchIds.has(b.id) ? 1 : 0;
+      if (benchA !== benchB) return benchB - benchA; // DESC: waiting bench & late joiners first
+
+      const effA = (actualGamesPlayed.get(a.id) ?? 0) + a.joinPlayOffset;
+      const effB = (actualGamesPlayed.get(b.id) ?? 0) + b.joinPlayOffset;
+      if (effA !== effB) return effA - effB; // ASC
+
+      return (tieBreakers.get(a.id) ?? 0) - (tieBreakers.get(b.id) ?? 0);
+    });
+
+    playing = ranked.slice(0, slotsNeeded);
+    benchPlayers = ranked.slice(slotsNeeded);
+  } else {
+    const shuffled = shuffleInPlace([...freePool], rand);
+    playing = shuffled.slice(0, slotsNeeded);
+    benchPlayers = shuffled.slice(slotsNeeded);
+  }
+
+  // 5. Single-court penalty solver (K = 250 restarts + greedy pairwise refinement)
+  let bestSlots = [...playing];
+  let bestCost = scoreSingleCourt(bestSlots, 0, slotsNeeded, effectiveConfig, history);
+
+  const candidate = [...playing];
+  for (let restart = 0; restart < RESTART_COUNT; restart += 1) {
+    shuffleInPlace(candidate, rand);
+    const cost = scoreSingleCourt(candidate, 0, slotsNeeded, effectiveConfig, history);
+    if (cost < bestCost) {
+      bestCost = cost;
+      bestSlots = [...candidate];
+      if (bestCost === 0) break;
+    }
+  }
+
+  if (bestCost > 0) {
+    for (let pass = 0; pass < MAX_REFINEMENT_PASSES; pass += 1) {
+      let improved = false;
+      for (let i = 0; i < slotsNeeded - 1; i += 1) {
+        for (let j = i + 1; j < slotsNeeded; j += 1) {
+          // Skip no-op intra-team swap in doubles
+          if (slotsNeeded === 4 && (i < 2) === (j < 2)) {
+            continue;
+          }
+
+          const beforeCost = scoreSingleCourt(bestSlots, 0, slotsNeeded, effectiveConfig, history);
+
+          const tmp = bestSlots[i];
+          bestSlots[i] = bestSlots[j];
+          bestSlots[j] = tmp;
+
+          const afterCost = scoreSingleCourt(bestSlots, 0, slotsNeeded, effectiveConfig, history);
+
+          if (afterCost < beforeCost) {
+            bestCost = afterCost;
+            improved = true;
+          } else {
+            bestSlots[j] = bestSlots[i];
+            bestSlots[i] = tmp;
+          }
+        }
+      }
+      if (!improved || bestCost === 0) break;
+    }
+  }
+
+  const { teamA, teamB } = getCourtSlice(bestSlots, 0, slotsNeeded);
+  const match: GeneratedMatch = {
+    courtNumber: targetCourtNumber,
+    teamA: teamA.map((p) => p.id),
+    teamB: teamB.map((p) => p.id),
+  };
+
+  const playerMap = new Map<string, MatchmakingPlayer>();
+  for (const p of players) {
+    playerMap.set(p.id, p);
+  }
+
+  const warnings = evaluateCourtGenderWarnings(
+    [match],
+    playerMap,
+    effectiveConfig.format,
+    effectiveConfig.genderRule,
+  );
+
+  return {
+    roundNumber: nextRoundNumber,
+    reshuffleNonce,
+    matches: [match],
+    bench: benchPlayers.map((p) => p.id),
+    warnings,
+  };
 }

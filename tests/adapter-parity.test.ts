@@ -19,11 +19,15 @@ import { BetterSqliteAdapter } from '../src/server/db/sqlite-adapter.js';
 function createSimulatedD1(): { d1: D1DatabaseLike; raw: Database.Database } {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = ON');
-  const schemaSql = fs.readFileSync(
-    path.join(resolveMigrationsDir(), '0001_initial_schema.sql'),
-    'utf8',
-  );
-  raw.exec(schemaSql);
+  const migrationsDir = resolveMigrationsDir();
+  const migrationFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort((a, b) => a.localeCompare(b));
+  for (const file of migrationFiles) {
+    const schemaSql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+    raw.exec(schemaSql);
+  }
 
   interface BoundStmt extends D1PreparedStatementLike {
     _sql: string;
@@ -161,7 +165,7 @@ describe('DbAdapter Parity & SQLite WAL Persistence', () => {
     expect(Number(db1.pragma('synchronous'))).toBe(1); // NORMAL = 1
 
     const firstRun = await runMigrations(db1);
-    expect(firstRun).toEqual(['0001_initial_schema.sql']);
+    expect(firstRun).toEqual(['0001_initial_schema.sql', '0002_per_court_queue.sql']);
 
     const secondRun = await runMigrations(db1);
     expect(secondRun).toEqual([]);

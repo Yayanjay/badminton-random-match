@@ -118,6 +118,16 @@ export function buildInsertRoundStatements(
   return { roundId, statements };
 }
 
+const ROUND_ID_CHUNK_SIZE = 50;
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
 export class RoundsRepository {
   constructor(private readonly db: DbAdapter) {}
 
@@ -132,26 +142,36 @@ export class RoundsRepository {
 
     if (roundRows.length === 0) return [];
 
-    const roundIds = roundRows.map((r) => r.id);
-    const placeholders = buildPlaceholders(roundIds.length);
+    const roundIdChunks = chunkArray(
+      roundRows.map((r) => r.id),
+      ROUND_ID_CHUNK_SIZE,
+    );
 
-    const [matchRows, benchRows] = await Promise.all([
-      this.db.query<MatchRow>(
-        `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-                team_a_score, team_b_score, status, updated_at
-         FROM matches
-         WHERE round_id IN (${placeholders})
-         ORDER BY court_number ASC`,
-        roundIds,
-      ),
-      this.db.query<BenchRow>(
-        `SELECT round_id, session_player_id
-         FROM round_benches
-         WHERE round_id IN (${placeholders})
-         ORDER BY session_player_id ASC`,
-        roundIds,
-      ),
-    ]);
+    const matchRows: MatchRow[] = [];
+    const benchRows: BenchRow[] = [];
+
+    for (const chunk of roundIdChunks) {
+      const placeholders = buildPlaceholders(chunk.length);
+      const [chunkMatches, chunkBenches] = await Promise.all([
+        this.db.query<MatchRow>(
+          `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
+                  team_a_score, team_b_score, status, updated_at
+           FROM matches
+           WHERE round_id IN (${placeholders})
+           ORDER BY court_number ASC`,
+          chunk,
+        ),
+        this.db.query<BenchRow>(
+          `SELECT round_id, session_player_id
+           FROM round_benches
+           WHERE round_id IN (${placeholders})
+           ORDER BY session_player_id ASC`,
+          chunk,
+        ),
+      ]);
+      matchRows.push(...chunkMatches);
+      benchRows.push(...chunkBenches);
+    }
 
     const matchesByRound = new Map<string, MatchDto[]>();
     for (const m of matchRows) {
@@ -231,11 +251,13 @@ export class RoundsRepository {
     const statements: SqlStatement[] = [];
 
     if (deleteRoundIds.length > 0) {
-      const placeholders = buildPlaceholders(deleteRoundIds.length);
-      statements.push({
-        sql: `DELETE FROM rounds WHERE id IN (${placeholders}) AND session_id = ?`,
-        params: [...deleteRoundIds, sessionId],
-      });
+      for (const chunk of chunkArray(deleteRoundIds, ROUND_ID_CHUNK_SIZE)) {
+        const placeholders = buildPlaceholders(chunk.length);
+        statements.push({
+          sql: `DELETE FROM rounds WHERE id IN (${placeholders}) AND session_id = ?`,
+          params: [...chunk, sessionId],
+        });
+      }
     }
 
     const createdIds: string[] = [];

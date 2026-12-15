@@ -61,5 +61,6 @@ export default defineConfig({
     outDir: 'dist/web',
     emptyOutDir: true,
     sourcemap: false,
+    assetsInlineLimit: 0,
   },
 });
