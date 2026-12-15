@@ -1,0 +1,25 @@
+name = "badminton-random-match"
+main = "src/server/entry-worker.ts"
+compatibility_date = "2025-01-01"
+
+# Built Svelte PWA static assets (served alongside /api/* when present)
+[assets]
+directory = "./dist/web"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# Cloudflare D1 database binding
+# Create with: npx wrangler d1 create badminton-random-match
+# Apply schema with: npx wrangler d1 migrations apply DB --remote
+[[d1_databases]]
+binding = "DB"
+database_name = "badminton-random-match"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Set secrets securely using Wrangler (never commit real PINs or secrets):
+#   npx wrangler secret put HOST_PIN
+#   npx wrangler secret put SESSION_SECRET
+[vars]
+# Optional non-secret runtime placeholders
+APP_ENV = "production"

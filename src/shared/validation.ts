@@ -1,0 +1,1018 @@
+import {
+  AppError,
+  type AddSessionPlayerInput,
+  type BackupClubRow,
+  type BackupEnvelopeV1,
+  type BackupExpenseParticipantRow,
+  type BackupMatchRow,
+  type BackupPlayerRow,
+  type BackupRoundBenchRow,
+  type BackupRoundRow,
+  type BackupSessionExpenseRow,
+  type BackupSessionPlayerRow,
+  type BackupSessionRow,
+  type CreateClubInput,
+  type CreatePlayerInput,
+  type CreateSessionInput,
+  type ExpenseSummaryDto,
+  type Gender,
+  type GenderRule,
+  type MatchStatus,
+  type RoundStatus,
+  type ScheduleMode,
+  type SessionFormat,
+  type SessionPlayerSeedInput,
+  type SessionPlayerStatus,
+  type SessionStatus,
+  type ShuttlecockMode,
+  type SwapPlayersInput,
+  type UpdateClubInput,
+  type UpdateExpenseParticipantInput,
+  type UpdateMatchScoreInput,
+  type UpdatePlayerInput,
+  type UpdateSessionInput,
+  type UpdateSessionPlayerInput,
+  type UpsertExpenseInput,
+} from './types.js';
+
+export const MAX_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const GENDERS = new Set<string>(['M', 'F']);
+const SESSION_STATUSES = new Set<string>(['active', 'completed']);
+const FORMATS = new Set<string>(['doubles', 'singles']);
+const GENDER_RULES = new Set<string>(['any', 'mixed', 'mens', 'womens']);
+const SCHEDULE_MODES = new Set<string>(['round_by_round', 'full_schedule', 'americano']);
+const SP_STATUSES = new Set<string>(['active', 'resting', 'left']);
+const ROUND_STATUSES = new Set<string>(['pending', 'in_progress', 'completed']);
+const MATCH_STATUSES = new Set<string>(['pending', 'completed']);
+const SHUTTLECOCK_MODES = new Set<string>(['unit', 'tube']);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown, minLen: number, maxLen: number): v is string {
+  if (typeof v !== 'string') return false;
+  const trimmed = v.trim();
+  return trimmed.length >= minLen && trimmed.length <= maxLen;
+}
+
+function isIntInRange(v: unknown, min: number, max: number): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+}
+
+function isBool01(v: unknown): v is 0 | 1 {
+  return v === 0 || v === 1;
+}
+
+function failValidation(message: string, details?: Record<string, unknown>): never {
+  throw new AppError(400, 'VALIDATION_ERROR', message, details);
+}
+
+function failBackup(message: string, details?: Record<string, unknown>): never {
+  throw new AppError(400, 'BACKUP_INVALID', message, details);
+}
+
+function parseGender(v: unknown, field = 'gender'): Gender | null {
+  if (v === undefined || v === null || v === '') return null;
+  if (typeof v === 'string' && GENDERS.has(v)) return v as Gender;
+  failValidation(`Invalid ${field}: must be "M", "F", or null.`, { field });
+}
+
+function parseCurrency(v: unknown, field = 'currency'): string {
+  if (typeof v !== 'string') {
+    failValidation(`${field} must be a string.`, { field });
+  }
+  const trimmed = v.trim().toUpperCase();
+  if (trimmed.length < 1 || trimmed.length > 8) {
+    failValidation(`${field} must be 1 to 8 characters.`, { field });
+  }
+  return trimmed;
+}
+
+// --- Clubs ---
+
+export function validateCreateClub(body: unknown): CreateClubInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  if (!isNonEmptyString(body.name, 1, 80)) {
+    failValidation('Club name must be 1 to 80 characters.', { field: 'name' });
+  }
+  const defaultCurrency =
+    body.defaultCurrency !== undefined
+      ? parseCurrency(body.defaultCurrency, 'defaultCurrency')
+      : 'IDR';
+  return { name: body.name.trim(), defaultCurrency };
+}
+
+export function validateUpdateClub(body: unknown): UpdateClubInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const out: UpdateClubInput = {};
+  if (body.name !== undefined) {
+    if (!isNonEmptyString(body.name, 1, 80)) {
+      failValidation('Club name must be 1 to 80 characters.', { field: 'name' });
+    }
+    out.name = body.name.trim();
+  }
+  if (body.defaultCurrency !== undefined) {
+    out.defaultCurrency = parseCurrency(body.defaultCurrency, 'defaultCurrency');
+  }
+  if (Object.keys(out).length === 0) {
+    failValidation('At least one field must be provided to update a club.');
+  }
+  return out;
+}
+
+// --- Players ---
+
+function validateSinglePlayerInput(item: unknown, index?: number): CreatePlayerInput {
+  const prefix = index !== undefined ? `players[${index}].` : '';
+  if (!isRecord(item)) failValidation(`${prefix}player must be an object.`);
+  if (!isNonEmptyString(item.name, 1, 60)) {
+    failValidation(`${prefix}name must be 1 to 60 characters.`, { field: `${prefix}name` });
+  }
+  const gender = parseGender(item.gender, `${prefix}gender`);
+  let skillLevel = 3;
+  if (item.skillLevel !== undefined) {
+    if (!isIntInRange(item.skillLevel, 1, 5)) {
+      failValidation(`${prefix}skillLevel must be an integer between 1 and 5.`, {
+        field: `${prefix}skillLevel`,
+      });
+    }
+    skillLevel = item.skillLevel;
+  }
+  return { name: item.name.trim(), gender, skillLevel };
+}
+
+export function validateCreatePlayers(body: unknown): {
+  isBatch: boolean;
+  players: CreatePlayerInput[];
+} {
+  if (Array.isArray(body)) {
+    if (body.length === 0 || body.length > 200) {
+      failValidation('Batch player array must contain 1 to 200 players.');
+    }
+    return {
+      isBatch: true,
+      players: body.map((item, i) => validateSinglePlayerInput(item, i)),
+    };
+  }
+  if (isRecord(body) && Array.isArray(body.players)) {
+    if (body.players.length === 0 || body.players.length > 200) {
+      failValidation('Batch players array must contain 1 to 200 players.');
+    }
+    return {
+      isBatch: true,
+      players: body.players.map((item, i) => validateSinglePlayerInput(item, i)),
+    };
+  }
+  return { isBatch: false, players: [validateSinglePlayerInput(body)] };
+}
+
+export function validateUpdatePlayer(body: unknown): UpdatePlayerInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const out: UpdatePlayerInput = {};
+  if (body.name !== undefined) {
+    if (!isNonEmptyString(body.name, 1, 60)) {
+      failValidation('Player name must be 1 to 60 characters.', { field: 'name' });
+    }
+    out.name = body.name.trim();
+  }
+  if (body.gender !== undefined) {
+    out.gender = parseGender(body.gender, 'gender');
+  }
+  if (body.skillLevel !== undefined) {
+    if (!isIntInRange(body.skillLevel, 1, 5)) {
+      failValidation('skillLevel must be an integer between 1 and 5.', { field: 'skillLevel' });
+    }
+    out.skillLevel = body.skillLevel;
+  }
+  if (body.isArchived !== undefined) {
+    if (typeof body.isArchived !== 'boolean') {
+      failValidation('isArchived must be a boolean.', { field: 'isArchived' });
+    }
+    out.isArchived = body.isArchived;
+  }
+  if (Object.keys(out).length === 0) {
+    failValidation('At least one field must be provided to update a player.');
+  }
+  return out;
+}
+
+// --- Sessions ---
+
+function validateSessionPlayerSeed(item: unknown, index: number): SessionPlayerSeedInput {
+  if (!isRecord(item)) failValidation(`players[${index}] must be an object.`);
+  let playerId: string | null = null;
+  if (item.playerId !== undefined && item.playerId !== null) {
+    if (!isNonEmptyString(item.playerId, 1, 128)) {
+      failValidation(`players[${index}].playerId must be a non-empty string or null.`);
+    }
+    playerId = item.playerId.trim();
+  }
+  let displayName: string | undefined;
+  if (item.displayName !== undefined) {
+    if (!isNonEmptyString(item.displayName, 1, 60)) {
+      failValidation(`players[${index}].displayName must be 1 to 60 characters.`);
+    }
+    displayName = item.displayName.trim();
+  }
+  if (!playerId && !displayName) {
+    failValidation(`players[${index}] requires displayName (or a valid club playerId).`);
+  }
+  const gender = item.gender !== undefined ? parseGender(item.gender, `players[${index}].gender`) : undefined;
+  let skillLevel: number | undefined;
+  if (item.skillLevel !== undefined) {
+    if (!isIntInRange(item.skillLevel, 1, 5)) {
+      failValidation(`players[${index}].skillLevel must be an integer between 1 and 5.`);
+    }
+    skillLevel = item.skillLevel;
+  }
+  return { playerId, displayName, gender, skillLevel };
+}
+
+export function validateCreateSession(body: unknown): CreateSessionInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+
+  let clubId: string | null = null;
+  if (body.clubId !== undefined && body.clubId !== null) {
+    if (!isNonEmptyString(body.clubId, 1, 128)) {
+      failValidation('clubId must be a non-empty string or null.', { field: 'clubId' });
+    }
+    clubId = body.clubId.trim();
+  }
+
+  if (!isNonEmptyString(body.title, 1, 100)) {
+    failValidation('Session title must be 1 to 100 characters.', { field: 'title' });
+  }
+  if (typeof body.format !== 'string' || !FORMATS.has(body.format)) {
+    failValidation('format must be "doubles" or "singles".', { field: 'format' });
+  }
+  const format = body.format as SessionFormat;
+
+  const genderRuleRaw = body.genderRule ?? 'any';
+  if (typeof genderRuleRaw !== 'string' || !GENDER_RULES.has(genderRuleRaw)) {
+    failValidation('genderRule must be "any", "mixed", "mens", or "womens".', {
+      field: 'genderRule',
+    });
+  }
+  const genderRule = genderRuleRaw as GenderRule;
+
+  if (typeof body.scheduleMode !== 'string' || !SCHEDULE_MODES.has(body.scheduleMode)) {
+    failValidation('scheduleMode must be "round_by_round", "full_schedule", or "americano".', {
+      field: 'scheduleMode',
+    });
+  }
+  const scheduleMode = body.scheduleMode as ScheduleMode;
+
+  if (!isIntInRange(body.courtCount, 1, 6)) {
+    failValidation('courtCount must be an integer between 1 and 6.', { field: 'courtCount' });
+  }
+
+  const targetScore = body.targetScore ?? (scheduleMode === 'americano' ? 24 : 21);
+  if (!isIntInRange(targetScore, 1, 99)) {
+    failValidation('targetScore must be an integer between 1 and 99.', { field: 'targetScore' });
+  }
+
+  let totalRounds: number | null = null;
+  if (body.totalRounds !== undefined && body.totalRounds !== null) {
+    if (!isIntInRange(body.totalRounds, 1, 20)) {
+      failValidation('totalRounds must be an integer between 1 and 20.', { field: 'totalRounds' });
+    }
+    totalRounds = body.totalRounds;
+  } else if (scheduleMode === 'full_schedule') {
+    totalRounds = 6;
+  }
+
+  const parseBool = (val: unknown, def: boolean, field: string): boolean => {
+    if (val === undefined) return def;
+    if (typeof val !== 'boolean') failValidation(`${field} must be a boolean.`, { field });
+    return val;
+  };
+
+  const skillBalancing = parseBool(body.skillBalancing, true, 'skillBalancing');
+  let avoidRepeats = parseBool(body.avoidRepeats, true, 'avoidRepeats');
+  let fairBenchRotation = parseBool(body.fairBenchRotation, true, 'fairBenchRotation');
+
+  // Americano forces avoidRepeats and fairBenchRotation ON
+  if (scheduleMode === 'americano') {
+    avoidRepeats = true;
+    fairBenchRotation = true;
+  }
+
+  if (!Array.isArray(body.players)) {
+    failValidation('players must be an array.', { field: 'players' });
+  }
+  if (body.players.length > 64) {
+    failValidation('Maximum 64 players per session.', { field: 'players' });
+  }
+  const players = body.players.map((p, idx) => validateSessionPlayerSeed(p, idx));
+
+  const generateFirstRound = parseBool(body.generateFirstRound, false, 'generateFirstRound');
+
+  return {
+    clubId,
+    title: body.title.trim(),
+    format,
+    genderRule,
+    scheduleMode,
+    courtCount: body.courtCount,
+    targetScore,
+    totalRounds,
+    skillBalancing,
+    avoidRepeats,
+    fairBenchRotation,
+    players,
+    generateFirstRound,
+  };
+}
+
+export function validateUpdateSession(body: unknown): UpdateSessionInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const out: UpdateSessionInput = {};
+
+  if (body.title !== undefined) {
+    if (!isNonEmptyString(body.title, 1, 100)) {
+      failValidation('title must be 1 to 100 characters.', { field: 'title' });
+    }
+    out.title = body.title.trim();
+  }
+  if (body.status !== undefined) {
+    if (typeof body.status !== 'string' || !SESSION_STATUSES.has(body.status)) {
+      failValidation('status must be "active" or "completed".', { field: 'status' });
+    }
+    out.status = body.status as SessionStatus;
+  }
+  if (body.genderRule !== undefined) {
+    if (typeof body.genderRule !== 'string' || !GENDER_RULES.has(body.genderRule)) {
+      failValidation('genderRule must be "any", "mixed", "mens", or "womens".', {
+        field: 'genderRule',
+      });
+    }
+    out.genderRule = body.genderRule as GenderRule;
+  }
+  if (body.courtCount !== undefined) {
+    if (!isIntInRange(body.courtCount, 1, 6)) {
+      failValidation('courtCount must be an integer between 1 and 6.', { field: 'courtCount' });
+    }
+    out.courtCount = body.courtCount;
+  }
+  if (body.targetScore !== undefined) {
+    if (!isIntInRange(body.targetScore, 1, 99)) {
+      failValidation('targetScore must be an integer between 1 and 99.', { field: 'targetScore' });
+    }
+    out.targetScore = body.targetScore;
+  }
+  if (body.totalRounds !== undefined) {
+    if (body.totalRounds === null) {
+      out.totalRounds = null;
+    } else if (isIntInRange(body.totalRounds, 1, 20)) {
+      out.totalRounds = body.totalRounds;
+    } else {
+      failValidation('totalRounds must be null or an integer between 1 and 20.', {
+        field: 'totalRounds',
+      });
+    }
+  }
+  if (body.skillBalancing !== undefined) {
+    if (typeof body.skillBalancing !== 'boolean') {
+      failValidation('skillBalancing must be a boolean.', { field: 'skillBalancing' });
+    }
+    out.skillBalancing = body.skillBalancing;
+  }
+  if (body.avoidRepeats !== undefined) {
+    if (typeof body.avoidRepeats !== 'boolean') {
+      failValidation('avoidRepeats must be a boolean.', { field: 'avoidRepeats' });
+    }
+    out.avoidRepeats = body.avoidRepeats;
+  }
+  if (body.fairBenchRotation !== undefined) {
+    if (typeof body.fairBenchRotation !== 'boolean') {
+      failValidation('fairBenchRotation must be a boolean.', { field: 'fairBenchRotation' });
+    }
+    out.fairBenchRotation = body.fairBenchRotation;
+  }
+
+  if (Object.keys(out).length === 0) {
+    failValidation('At least one field must be provided to update a session.');
+  }
+  return out;
+}
+
+export function validateAddSessionPlayer(body: unknown): AddSessionPlayerInput {
+  return validateSessionPlayerSeed(body, 0);
+}
+
+export function validateUpdateSessionPlayer(body: unknown): UpdateSessionPlayerInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const out: UpdateSessionPlayerInput = {};
+  if (body.status !== undefined) {
+    if (typeof body.status !== 'string' || !SP_STATUSES.has(body.status)) {
+      failValidation('status must be "active", "resting", or "left".', { field: 'status' });
+    }
+    out.status = body.status as SessionPlayerStatus;
+  }
+  if (body.displayName !== undefined) {
+    if (!isNonEmptyString(body.displayName, 1, 60)) {
+      failValidation('displayName must be 1 to 60 characters.', { field: 'displayName' });
+    }
+    out.displayName = body.displayName.trim();
+  }
+  if (body.gender !== undefined) {
+    out.gender = parseGender(body.gender, 'gender');
+  }
+  if (body.skillLevel !== undefined) {
+    if (!isIntInRange(body.skillLevel, 1, 5)) {
+      failValidation('skillLevel must be an integer between 1 and 5.', { field: 'skillLevel' });
+    }
+    out.skillLevel = body.skillLevel;
+  }
+  if (Object.keys(out).length === 0) {
+    failValidation('At least one field must be provided to update a session player.');
+  }
+  return out;
+}
+
+// --- Swap & Scoring ---
+
+export function validateSwapPlayers(body: unknown): SwapPlayersInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  if (!isNonEmptyString(body.playerAId, 1, 128) || !isNonEmptyString(body.playerBId, 1, 128)) {
+    failValidation('Both playerAId and playerBId must be non-empty strings.');
+  }
+  const playerAId = body.playerAId.trim();
+  const playerBId = body.playerBId.trim();
+  if (playerAId === playerBId) {
+    failValidation('playerAId and playerBId must be different players.');
+  }
+  return { playerAId, playerBId };
+}
+
+export function validateUpdateMatchScore(body: unknown): UpdateMatchScoreInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  if (!isIntInRange(body.teamAScore, 0, 99)) {
+    failValidation('teamAScore must be an integer between 0 and 99.', { field: 'teamAScore' });
+  }
+  if (!isIntInRange(body.teamBScore, 0, 99)) {
+    failValidation('teamBScore must be an integer between 0 and 99.', { field: 'teamBScore' });
+  }
+  let allowAmericanoOverride = false;
+  if (body.allowAmericanoOverride !== undefined) {
+    if (typeof body.allowAmericanoOverride !== 'boolean') {
+      failValidation('allowAmericanoOverride must be a boolean.', {
+        field: 'allowAmericanoOverride',
+      });
+    }
+    allowAmericanoOverride = body.allowAmericanoOverride;
+  }
+  return {
+    teamAScore: body.teamAScore,
+    teamBScore: body.teamBScore,
+    allowAmericanoOverride,
+  };
+}
+
+// --- Expenses & Deterministic Cost Splitting ---
+
+export function validateUpsertExpense(body: unknown): UpsertExpenseInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const currency = body.currency !== undefined ? parseCurrency(body.currency, 'currency') : 'IDR';
+  const courtFee = body.courtFee ?? 0;
+  if (!isIntInRange(courtFee, 0, 1_000_000_000)) {
+    failValidation('courtFee must be a non-negative integer.', { field: 'courtFee' });
+  }
+  const shuttlecockModeRaw = body.shuttlecockMode ?? 'unit';
+  if (typeof shuttlecockModeRaw !== 'string' || !SHUTTLECOCK_MODES.has(shuttlecockModeRaw)) {
+    failValidation('shuttlecockMode must be "unit" or "tube".', { field: 'shuttlecockMode' });
+  }
+  const shuttlecockQty = body.shuttlecockQty ?? 0;
+  if (!isIntInRange(shuttlecockQty, 0, 10_000)) {
+    failValidation('shuttlecockQty must be a non-negative integer.', { field: 'shuttlecockQty' });
+  }
+  const shuttlecockUnitPrice = body.shuttlecockUnitPrice ?? 0;
+  if (!isIntInRange(shuttlecockUnitPrice, 0, 1_000_000_000)) {
+    failValidation('shuttlecockUnitPrice must be a non-negative integer.', {
+      field: 'shuttlecockUnitPrice',
+    });
+  }
+  const extraFee = body.extraFee ?? 0;
+  if (!isIntInRange(extraFee, 0, 1_000_000_000)) {
+    failValidation('extraFee must be a non-negative integer.', { field: 'extraFee' });
+  }
+  const notes = body.notes ?? '';
+  if (typeof notes !== 'string' || notes.length > 500) {
+    failValidation('notes must be a string up to 500 characters.', { field: 'notes' });
+  }
+  return {
+    currency,
+    courtFee,
+    shuttlecockMode: shuttlecockModeRaw as ShuttlecockMode,
+    shuttlecockQty,
+    shuttlecockUnitPrice,
+    extraFee,
+    notes: notes.trim(),
+  };
+}
+
+export function validateUpdateExpenseParticipant(body: unknown): UpdateExpenseParticipantInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const out: UpdateExpenseParticipantInput = {};
+  if (body.isExempt !== undefined) {
+    if (typeof body.isExempt !== 'boolean') {
+      failValidation('isExempt must be a boolean.', { field: 'isExempt' });
+    }
+    out.isExempt = body.isExempt;
+  }
+  if (body.isPaid !== undefined) {
+    if (typeof body.isPaid !== 'boolean') {
+      failValidation('isPaid must be a boolean.', { field: 'isPaid' });
+    }
+    out.isPaid = body.isPaid;
+  }
+  if (Object.keys(out).length === 0) {
+    failValidation('At least one of isExempt or isPaid must be provided.');
+  }
+  return out;
+}
+
+/**
+ * Pure deterministic integer cost-split calculation.
+ * - totalCost = courtFee + (shuttlecockQty * shuttlecockUnitPrice) + extraFee
+ * - Rounding unit: 500 for IDR, 1 for all other currencies
+ * - Per-player share rounded UP to nearest roundingUnit using exact integer division.
+ */
+export function calculateExpenseSummary(
+  config: {
+    currency: string;
+    courtFee: number;
+    shuttlecockQty: number;
+    shuttlecockUnitPrice: number;
+    extraFee: number;
+  },
+  participants: Array<{ isExempt: boolean; isPaid: boolean }>,
+): ExpenseSummaryDto {
+  const currency = config.currency.toUpperCase();
+  const shuttlecockCost = config.shuttlecockQty * config.shuttlecockUnitPrice;
+  const totalCost = config.courtFee + shuttlecockCost + config.extraFee;
+
+  let payingCount = 0;
+  let exemptCount = 0;
+  let paidCount = 0;
+
+  for (const p of participants) {
+    if (p.isExempt) {
+      exemptCount += 1;
+    } else {
+      payingCount += 1;
+      if (p.isPaid) {
+        paidCount += 1;
+      }
+    }
+  }
+
+  const roundingUnit = currency === 'IDR' ? 500 : 1;
+  let perPlayerShare = 0;
+  let exactPerPlayerShare = 0;
+
+  if (payingCount > 0 && totalCost > 0) {
+    exactPerPlayerShare = totalCost / payingCount;
+    const denominator = payingCount * roundingUnit;
+    perPlayerShare = Math.floor((totalCost + denominator - 1) / denominator) * roundingUnit;
+  }
+
+  const collectedAmount = paidCount * perPlayerShare;
+  const totalCollectible = payingCount * perPlayerShare;
+  const remainingAmount = Math.max(0, totalCollectible - collectedAmount);
+
+  return {
+    currency,
+    courtFee: config.courtFee,
+    shuttlecockCost,
+    extraFee: config.extraFee,
+    totalCost,
+    exactTotal: totalCost,
+    payingCount,
+    exemptCount,
+    paidCount,
+    perPlayerShare,
+    exactPerPlayerShare,
+    roundingUnit,
+    collectedAmount,
+    remainingAmount,
+  };
+}
+
+// --- Versioned JSON Backup Validator (Schema Version 1) ---
+
+function reqStr(obj: Record<string, unknown>, key: string, ctx: string, min = 1, max = 500): string {
+  const v = obj[key];
+  if (typeof v !== 'string') failBackup(`${ctx}.${key} must be a string.`);
+  if (v.trim().length < min || v.length > max) {
+    failBackup(`${ctx}.${key} length out of bounds.`);
+  }
+  return v;
+}
+
+function optStr(obj: Record<string, unknown>, key: string, ctx: string, max = 500): string | null {
+  const v = obj[key];
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'string' || v.length > max) {
+    failBackup(`${ctx}.${key} must be a string or null.`);
+  }
+  return v;
+}
+
+function reqInt(obj: Record<string, unknown>, key: string, ctx: string, min: number, max: number): number {
+  const v = obj[key];
+  if (!isIntInRange(v, min, max)) {
+    failBackup(`${ctx}.${key} must be an integer between ${min} and ${max}.`);
+  }
+  return v;
+}
+
+function optInt(obj: Record<string, unknown>, key: string, ctx: string, min: number, max: number): number | null {
+  const v = obj[key];
+  if (v === null || v === undefined) return null;
+  if (!isIntInRange(v, min, max)) {
+    failBackup(`${ctx}.${key} must be null or an integer between ${min} and ${max}.`);
+  }
+  return v;
+}
+
+function reqBool01(obj: Record<string, unknown>, key: string, ctx: string): 0 | 1 {
+  const v = obj[key];
+  if (!isBool01(v)) {
+    failBackup(`${ctx}.${key} must be 0 or 1.`);
+  }
+  return v;
+}
+
+function reqEnum<T extends string>(
+  obj: Record<string, unknown>,
+  key: string,
+  ctx: string,
+  allowed: Set<string>,
+): T {
+  const v = obj[key];
+  if (typeof v !== 'string' || !allowed.has(v)) {
+    failBackup(`${ctx}.${key} has an invalid enum value.`);
+  }
+  return v as T;
+}
+
+function optGender(obj: Record<string, unknown>, key: string, ctx: string): Gender | null {
+  const v = obj[key];
+  if (v === null || v === undefined) return null;
+  if (typeof v !== 'string' || !GENDERS.has(v)) {
+    failBackup(`${ctx}.${key} must be "M", "F", or null.`);
+  }
+  return v as Gender;
+}
+
+export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
+  if (!isRecord(raw)) failBackup('Backup payload must be a JSON object.');
+  if (raw.schemaVersion !== 1) {
+    failBackup('Unsupported backup schemaVersion; expected 1.', {
+      schemaVersion: raw.schemaVersion,
+    });
+  }
+  if (raw.app !== 'badminton-random-match') {
+    failBackup('Invalid backup app identifier.');
+  }
+  if (typeof raw.exportedAt !== 'string' || raw.exportedAt.trim().length === 0) {
+    failBackup('Backup exportedAt must be a non-empty ISO timestamp string.');
+  }
+  if (!isRecord(raw.data)) {
+    failBackup('Backup data must be an object containing all 9 tables.');
+  }
+
+  const requiredTables = [
+    'clubs',
+    'players',
+    'sessions',
+    'sessionPlayers',
+    'rounds',
+    'matches',
+    'roundBenches',
+    'sessionExpenses',
+    'expenseParticipants',
+  ] as const;
+
+  for (const table of requiredTables) {
+    if (!Array.isArray(raw.data[table])) {
+      failBackup(`Backup data.${table} must be an array.`);
+    }
+  }
+
+  // 1. clubs
+  const clubIds = new Set<string>();
+  const clubs: BackupClubRow[] = (raw.data.clubs as unknown[]).map((r, i) => {
+    const ctx = `data.clubs[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const id = reqStr(r, 'id', ctx, 1, 128);
+    if (clubIds.has(id)) failBackup(`Duplicate club id: ${id}`);
+    clubIds.add(id);
+    return {
+      id,
+      name: reqStr(r, 'name', ctx, 1, 80),
+      default_currency: reqStr(r, 'default_currency', ctx, 1, 8),
+      created_at: reqStr(r, 'created_at', ctx, 1, 64),
+      updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+    };
+  });
+
+  // 2. players
+  const playerIds = new Set<string>();
+  const players: BackupPlayerRow[] = (raw.data.players as unknown[]).map((r, i) => {
+    const ctx = `data.players[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const id = reqStr(r, 'id', ctx, 1, 128);
+    if (playerIds.has(id)) failBackup(`Duplicate player id: ${id}`);
+    playerIds.add(id);
+    const club_id = reqStr(r, 'club_id', ctx, 1, 128);
+    if (!clubIds.has(club_id)) {
+      failBackup(`${ctx}.club_id references unknown club: ${club_id}`);
+    }
+    return {
+      id,
+      club_id,
+      name: reqStr(r, 'name', ctx, 1, 60),
+      gender: optGender(r, 'gender', ctx),
+      skill_level: reqInt(r, 'skill_level', ctx, 1, 5),
+      is_archived: reqBool01(r, 'is_archived', ctx),
+      created_at: reqStr(r, 'created_at', ctx, 1, 64),
+      updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+    };
+  });
+
+  // 3. sessions
+  const sessionIds = new Set<string>();
+  const sessions: BackupSessionRow[] = (raw.data.sessions as unknown[]).map((r, i) => {
+    const ctx = `data.sessions[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const id = reqStr(r, 'id', ctx, 1, 128);
+    if (sessionIds.has(id)) failBackup(`Duplicate session id: ${id}`);
+    sessionIds.add(id);
+    const club_id = optStr(r, 'club_id', ctx, 128);
+    if (club_id !== null && !clubIds.has(club_id)) {
+      failBackup(`${ctx}.club_id references unknown club: ${club_id}`);
+    }
+    return {
+      id,
+      club_id,
+      title: reqStr(r, 'title', ctx, 1, 100),
+      status: reqEnum<SessionStatus>(r, 'status', ctx, SESSION_STATUSES),
+      format: reqEnum<SessionFormat>(r, 'format', ctx, FORMATS),
+      gender_rule: reqEnum<GenderRule>(r, 'gender_rule', ctx, GENDER_RULES),
+      schedule_mode: reqEnum<ScheduleMode>(r, 'schedule_mode', ctx, SCHEDULE_MODES),
+      court_count: reqInt(r, 'court_count', ctx, 1, 6),
+      target_score: reqInt(r, 'target_score', ctx, 1, 99),
+      total_rounds: optInt(r, 'total_rounds', ctx, 1, 20),
+      skill_balancing: reqBool01(r, 'skill_balancing', ctx),
+      avoid_repeats: reqBool01(r, 'avoid_repeats', ctx),
+      fair_bench_rotation: reqBool01(r, 'fair_bench_rotation', ctx),
+      started_at: reqStr(r, 'started_at', ctx, 1, 64),
+      ended_at: optStr(r, 'ended_at', ctx, 64),
+      created_at: reqStr(r, 'created_at', ctx, 1, 64),
+      updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+    };
+  });
+
+  // 4. sessionPlayers
+  const spIds = new Set<string>();
+  const spToSession = new Map<string, string>();
+  const sessionPlayers: BackupSessionPlayerRow[] = (raw.data.sessionPlayers as unknown[]).map(
+    (r, i) => {
+      const ctx = `data.sessionPlayers[${i}]`;
+      if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+      const id = reqStr(r, 'id', ctx, 1, 128);
+      if (spIds.has(id)) failBackup(`Duplicate session_player id: ${id}`);
+      spIds.add(id);
+      const session_id = reqStr(r, 'session_id', ctx, 1, 128);
+      if (!sessionIds.has(session_id)) {
+        failBackup(`${ctx}.session_id references unknown session: ${session_id}`);
+      }
+      spToSession.set(id, session_id);
+      const player_id = optStr(r, 'player_id', ctx, 128);
+      if (player_id !== null && !playerIds.has(player_id)) {
+        failBackup(`${ctx}.player_id references unknown player: ${player_id}`);
+      }
+      return {
+        id,
+        session_id,
+        player_id,
+        display_name: reqStr(r, 'display_name', ctx, 1, 60),
+        gender: optGender(r, 'gender', ctx),
+        skill_level: reqInt(r, 'skill_level', ctx, 1, 5),
+        status: reqEnum<SessionPlayerStatus>(r, 'status', ctx, SP_STATUSES),
+        join_round: reqInt(r, 'join_round', ctx, 1, 10000),
+        join_play_offset: reqInt(r, 'join_play_offset', ctx, 0, 10000),
+        created_at: reqStr(r, 'created_at', ctx, 1, 64),
+      };
+    },
+  );
+
+  // 5. rounds
+  const roundIds = new Set<string>();
+  const roundToSession = new Map<string, string>();
+  const sessionRoundUnique = new Set<string>();
+  const rounds: BackupRoundRow[] = (raw.data.rounds as unknown[]).map((r, i) => {
+    const ctx = `data.rounds[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const id = reqStr(r, 'id', ctx, 1, 128);
+    if (roundIds.has(id)) failBackup(`Duplicate round id: ${id}`);
+    roundIds.add(id);
+    const session_id = reqStr(r, 'session_id', ctx, 1, 128);
+    if (!sessionIds.has(session_id)) {
+      failBackup(`${ctx}.session_id references unknown session: ${session_id}`);
+    }
+    const round_number = reqInt(r, 'round_number', ctx, 1, 10000);
+    const uniqueKey = `${session_id}:${round_number}`;
+    if (sessionRoundUnique.has(uniqueKey)) {
+      failBackup(`Duplicate (session_id, round_number) in ${ctx}`);
+    }
+    sessionRoundUnique.add(uniqueKey);
+    roundToSession.set(id, session_id);
+
+    const warnings_json = reqStr(r, 'warnings_json', ctx, 2, 10000);
+    try {
+      const parsed = JSON.parse(warnings_json);
+      if (!Array.isArray(parsed)) failBackup(`${ctx}.warnings_json must encode a JSON array.`);
+    } catch {
+      failBackup(`${ctx}.warnings_json must be valid JSON.`);
+    }
+
+    return {
+      id,
+      session_id,
+      round_number,
+      status: reqEnum<RoundStatus>(r, 'status', ctx, ROUND_STATUSES),
+      reshuffle_nonce: reqInt(r, 'reshuffle_nonce', ctx, 0, 1000000),
+      warnings_json,
+      created_at: reqStr(r, 'created_at', ctx, 1, 64),
+      updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+    };
+  });
+
+  // 6. matches
+  const matchIds = new Set<string>();
+  const roundCourtUnique = new Set<string>();
+  const matches: BackupMatchRow[] = (raw.data.matches as unknown[]).map((r, i) => {
+    const ctx = `data.matches[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const id = reqStr(r, 'id', ctx, 1, 128);
+    if (matchIds.has(id)) failBackup(`Duplicate match id: ${id}`);
+    matchIds.add(id);
+    const round_id = reqStr(r, 'round_id', ctx, 1, 128);
+    if (!roundIds.has(round_id)) {
+      failBackup(`${ctx}.round_id references unknown round: ${round_id}`);
+    }
+    const roundSessionId = roundToSession.get(round_id);
+    const court_number = reqInt(r, 'court_number', ctx, 1, 6);
+    const uniqueKey = `${round_id}:${court_number}`;
+    if (roundCourtUnique.has(uniqueKey)) {
+      failBackup(`Duplicate (round_id, court_number) in ${ctx}`);
+    }
+    roundCourtUnique.add(uniqueKey);
+
+    const checkSpRef = (spId: string | null, field: string) => {
+      if (spId === null) return;
+      if (!spIds.has(spId)) {
+        failBackup(`${ctx}.${field} references unknown session_player: ${spId}`);
+      }
+      if (spToSession.get(spId) !== roundSessionId) {
+        failBackup(`${ctx}.${field} belongs to a different session than its round.`);
+      }
+    };
+
+    const team_a_p1_id = reqStr(r, 'team_a_p1_id', ctx, 1, 128);
+    const team_a_p2_id = optStr(r, 'team_a_p2_id', ctx, 128);
+    const team_b_p1_id = reqStr(r, 'team_b_p1_id', ctx, 1, 128);
+    const team_b_p2_id = optStr(r, 'team_b_p2_id', ctx, 128);
+    checkSpRef(team_a_p1_id, 'team_a_p1_id');
+    checkSpRef(team_a_p2_id, 'team_a_p2_id');
+    checkSpRef(team_b_p1_id, 'team_b_p1_id');
+    checkSpRef(team_b_p2_id, 'team_b_p2_id');
+
+    return {
+      id,
+      round_id,
+      court_number,
+      team_a_p1_id,
+      team_a_p2_id,
+      team_b_p1_id,
+      team_b_p2_id,
+      team_a_score: optInt(r, 'team_a_score', ctx, 0, 99),
+      team_b_score: optInt(r, 'team_b_score', ctx, 0, 99),
+      status: reqEnum<MatchStatus>(r, 'status', ctx, MATCH_STATUSES),
+      updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+    };
+  });
+
+  // 7. roundBenches
+  const benchPks = new Set<string>();
+  const roundBenches: BackupRoundBenchRow[] = (raw.data.roundBenches as unknown[]).map((r, i) => {
+    const ctx = `data.roundBenches[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const round_id = reqStr(r, 'round_id', ctx, 1, 128);
+    const session_player_id = reqStr(r, 'session_player_id', ctx, 1, 128);
+    if (!roundIds.has(round_id)) {
+      failBackup(`${ctx}.round_id references unknown round: ${round_id}`);
+    }
+    if (!spIds.has(session_player_id)) {
+      failBackup(`${ctx}.session_player_id references unknown session_player: ${session_player_id}`);
+    }
+    if (spToSession.get(session_player_id) !== roundToSession.get(round_id)) {
+      failBackup(`${ctx} session_player belongs to a different session than round.`);
+    }
+    const pk = `${round_id}:${session_player_id}`;
+    if (benchPks.has(pk)) failBackup(`Duplicate round_benches PK in ${ctx}`);
+    benchPks.add(pk);
+    return { round_id, session_player_id };
+  });
+
+  // 8. sessionExpenses
+  const expenseIds = new Set<string>();
+  const expenseSessions = new Set<string>();
+  const expenseToSession = new Map<string, string>();
+  const sessionExpenses: BackupSessionExpenseRow[] = (raw.data.sessionExpenses as unknown[]).map(
+    (r, i) => {
+      const ctx = `data.sessionExpenses[${i}]`;
+      if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+      const id = reqStr(r, 'id', ctx, 1, 128);
+      if (expenseIds.has(id)) failBackup(`Duplicate session_expense id: ${id}`);
+      expenseIds.add(id);
+      const session_id = reqStr(r, 'session_id', ctx, 1, 128);
+      if (!sessionIds.has(session_id)) {
+        failBackup(`${ctx}.session_id references unknown session: ${session_id}`);
+      }
+      if (expenseSessions.has(session_id)) {
+        failBackup(`Duplicate session_expenses.session_id: ${session_id}`);
+      }
+      expenseSessions.add(session_id);
+      expenseToSession.set(id, session_id);
+      const notes = r.notes;
+      if (typeof notes !== 'string' || notes.length > 500) {
+        failBackup(`${ctx}.notes must be a string up to 500 characters.`);
+      }
+      return {
+        id,
+        session_id,
+        currency: reqStr(r, 'currency', ctx, 1, 8),
+        court_fee: reqInt(r, 'court_fee', ctx, 0, 1_000_000_000),
+        shuttlecock_mode: reqEnum<ShuttlecockMode>(r, 'shuttlecock_mode', ctx, SHUTTLECOCK_MODES),
+        shuttlecock_qty: reqInt(r, 'shuttlecock_qty', ctx, 0, 10000),
+        shuttlecock_unit_price: reqInt(r, 'shuttlecock_unit_price', ctx, 0, 1_000_000_000),
+        extra_fee: reqInt(r, 'extra_fee', ctx, 0, 1_000_000_000),
+        notes,
+        updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+      };
+    },
+  );
+
+  // 9. expenseParticipants
+  const epPks = new Set<string>();
+  const expenseParticipants: BackupExpenseParticipantRow[] = (
+    raw.data.expenseParticipants as unknown[]
+  ).map((r, i) => {
+    const ctx = `data.expenseParticipants[${i}]`;
+    if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+    const expense_id = reqStr(r, 'expense_id', ctx, 1, 128);
+    const session_player_id = reqStr(r, 'session_player_id', ctx, 1, 128);
+    if (!expenseIds.has(expense_id)) {
+      failBackup(`${ctx}.expense_id references unknown session_expense: ${expense_id}`);
+    }
+    if (!spIds.has(session_player_id)) {
+      failBackup(`${ctx}.session_player_id references unknown session_player: ${session_player_id}`);
+    }
+    if (spToSession.get(session_player_id) !== expenseToSession.get(expense_id)) {
+      failBackup(`${ctx} session_player belongs to a different session than expense.`);
+    }
+    const pk = `${expense_id}:${session_player_id}`;
+    if (epPks.has(pk)) failBackup(`Duplicate expense_participants PK in ${ctx}`);
+    epPks.add(pk);
+    return {
+      expense_id,
+      session_player_id,
+      is_exempt: reqBool01(r, 'is_exempt', ctx),
+      is_paid: reqBool01(r, 'is_paid', ctx),
+      updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+    };
+  });
+
+  return {
+    schemaVersion: 1,
+    exportedAt: raw.exportedAt,
+    app: 'badminton-random-match',
+    data: {
+      clubs,
+      players,
+      sessions,
+      sessionPlayers,
+      rounds,
+      matches,
+      roundBenches,
+      sessionExpenses,
+      expenseParticipants,
+    },
+  };
+}

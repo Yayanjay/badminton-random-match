@@ -1,0 +1,48 @@
+{
+  "name": "badminton-random-match",
+  "version": "1.0.0",
+  "description": "Open-source, zero-telemetry badminton mabar matchmaker, scorekeeper, and cost splitter (Cloudflare Workers + D1 and Docker + SQLite).",
+  "license": "MIT",
+  "type": "module",
+  "private": false,
+  "scripts": {
+    "dev": "tsx watch src/server/entry-node.ts",
+    "dev:web": "vite",
+    "start": "node dist/server/entry-node.js",
+    "build:server": "tsc -p tsconfig.build.json",
+    "build:web": "vite build",
+    "build": "npm run build:server && npm run build:web",
+    "typecheck": "tsc --noEmit && svelte-check --tsconfig ./tsconfig.web.json",
+    "typecheck:server": "tsc --noEmit",
+    "typecheck:web": "svelte-check --tsconfig ./tsconfig.web.json",
+    "test": "vitest run",
+    "migrate": "tsx src/server/db/migrate.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.12",
+    "better-sqlite3": "^11.7.0",
+    "hono": "^4.6.16"
+  },
+  "devDependencies": {
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
+    "@sveltejs/vite-plugin-svelte": "^4.0.4",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.2",
+    "autoprefixer": "^10.7.1",
+    "clsx": "^2.1.1",
+    "lucide-svelte": "^0.469.0",
+    "postcss": "^8.5.35",
+    "svelte": "^5.61.0",
+    "svelte-check": "^4.8.0",
+    "tailwind-merge": "^2.6.2",
+    "tailwindcss": "^3.4.19",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.21",
+    "vite-plugin-pwa": "^0.21.2",
+    "vitest": "^2.1.8"
+  }
+}

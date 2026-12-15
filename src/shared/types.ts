@@ -1,0 +1,529 @@
+export type Gender = 'M' | 'F';
+export type SessionStatus = 'active' | 'completed';
+export type SessionFormat = 'doubles' | 'singles';
+export type GenderRule = 'any' | 'mixed' | 'mens' | 'womens';
+export type ScheduleMode = 'round_by_round' | 'full_schedule' | 'americano';
+export type SessionPlayerStatus = 'active' | 'resting' | 'left';
+export type RoundStatus = 'pending' | 'in_progress' | 'completed';
+export type MatchStatus = 'pending' | 'completed';
+export type ShuttlecockMode = 'unit' | 'tube';
+
+export type ErrorCode =
+  | 'INVALID_PIN'
+  | 'HOST_PIN_NOT_CONFIGURED'
+  | 'RATE_LIMITED'
+  | 'UNAUTHORIZED'
+  | 'INSUFFICIENT_PLAYERS'
+  | 'ROUND_ALREADY_STARTED'
+  | 'VALIDATION_ERROR'
+  | 'NOT_FOUND'
+  | 'PAYLOAD_TOO_LARGE'
+  | 'BACKUP_INVALID'
+  | 'INTERNAL_ERROR';
+
+export interface ApiErrorEnvelope {
+  error: {
+    code: ErrorCode;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
+export class AppError extends Error {
+  readonly status: number;
+  readonly code: ErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    code: ErrorCode,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'AppError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+
+  toEnvelope(): ApiErrorEnvelope {
+    return {
+      error: {
+        code: this.code,
+        message: this.message,
+        ...(this.details !== undefined ? { details: this.details } : {}),
+      },
+    };
+  }
+}
+
+// --- Auth ---
+
+export interface AuthStatusResponse {
+  isHost: boolean;
+  pinConfigured: boolean;
+}
+
+// --- Clubs & Players ---
+
+export interface ClubDto {
+  id: string;
+  name: string;
+  defaultCurrency: string;
+  activePlayerCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlayerDto {
+  id: string;
+  clubId: string;
+  name: string;
+  gender: Gender | null;
+  skillLevel: number;
+  isArchived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateClubInput {
+  name: string;
+  defaultCurrency?: string;
+}
+
+export interface UpdateClubInput {
+  name?: string;
+  defaultCurrency?: string;
+}
+
+export interface CreatePlayerInput {
+  name: string;
+  gender?: Gender | null;
+  skillLevel?: number;
+}
+
+export interface UpdatePlayerInput {
+  name?: string;
+  gender?: Gender | null;
+  skillLevel?: number;
+  isArchived?: boolean;
+}
+
+// --- Sessions & Rounds ---
+
+export interface SessionRulesDto {
+  skillBalancing: boolean;
+  avoidRepeats: boolean;
+  fairBenchRotation: boolean;
+}
+
+export interface SessionDto {
+  id: string;
+  clubId: string | null;
+  title: string;
+  status: SessionStatus;
+  format: SessionFormat;
+  genderRule: GenderRule;
+  scheduleMode: ScheduleMode;
+  courtCount: number;
+  targetScore: number;
+  totalRounds: number | null;
+  rules: SessionRulesDto;
+  startedAt: string;
+  endedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionListItemDto extends SessionDto {
+  playerCount: number;
+  roundCount: number;
+  hasExpense: boolean;
+  paidCount: number;
+  payingCount: number;
+}
+
+export interface SessionPlayerDto {
+  id: string;
+  sessionId: string;
+  playerId: string | null;
+  displayName: string;
+  gender: Gender | null;
+  skillLevel: number;
+  status: SessionPlayerStatus;
+  joinRound: number;
+  joinPlayOffset: number;
+  createdAt: string;
+}
+
+export interface RoundWarning {
+  code: 'GENDER_FALLBACK';
+  courtNumber: number;
+  messageKey:
+    | 'warnings.gender_fallback_mixed'
+    | 'warnings.gender_fallback_mens'
+    | 'warnings.gender_fallback_womens';
+}
+
+export interface MatchDto {
+  id: string;
+  roundId: string;
+  courtNumber: number;
+  teamA: string[];
+  teamB: string[];
+  teamAScore: number | null;
+  teamBScore: number | null;
+  status: MatchStatus;
+  updatedAt: string;
+}
+
+export interface RoundDto {
+  id: string;
+  sessionId: string;
+  roundNumber: number;
+  status: RoundStatus;
+  reshuffleNonce: number;
+  warnings: RoundWarning[];
+  matches: MatchDto[];
+  bench: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionLeaderboardEntry {
+  sessionPlayerId: string;
+  playerId: string | null;
+  displayName: string;
+  status: SessionPlayerStatus;
+  gamesPlayed: number;
+  wins: number;
+  losses: number;
+  pointsFor: number;
+  pointsAgainst: number;
+  pointDiff: number;
+  americanoPoints: number;
+}
+
+export interface AllTimeLeaderboardEntry {
+  playerId: string;
+  clubId: string | null;
+  name: string;
+  gender: Gender | null;
+  skillLevel: number;
+  sessions: number;
+  games: number;
+  wins: number;
+  losses: number;
+  winPct: number;
+  pointsFor: number;
+  pointsAgainst: number;
+  pointDiff: number;
+  americanoPoints: number;
+}
+
+// --- Expenses ---
+
+export interface SessionExpenseDto {
+  id: string;
+  sessionId: string;
+  currency: string;
+  courtFee: number;
+  shuttlecockMode: ShuttlecockMode;
+  shuttlecockQty: number;
+  shuttlecockUnitPrice: number;
+  extraFee: number;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface ExpenseParticipantDto {
+  expenseId: string | null;
+  sessionPlayerId: string;
+  displayName: string;
+  status: SessionPlayerStatus;
+  isExempt: boolean;
+  isPaid: boolean;
+  shareAmount: number;
+  updatedAt: string | null;
+}
+
+export interface ExpenseSummaryDto {
+  currency: string;
+  courtFee: number;
+  shuttlecockCost: number;
+  extraFee: number;
+  totalCost: number;
+  exactTotal: number;
+  payingCount: number;
+  exemptCount: number;
+  paidCount: number;
+  perPlayerShare: number;
+  exactPerPlayerShare: number;
+  roundingUnit: number;
+  collectedAmount: number;
+  remainingAmount: number;
+}
+
+export interface SessionExpenseResponse {
+  exists: boolean;
+  expense: SessionExpenseDto | null;
+  participants: ExpenseParticipantDto[];
+  summary: ExpenseSummaryDto;
+}
+
+export interface UpsertExpenseInput {
+  currency: string;
+  courtFee: number;
+  shuttlecockMode: ShuttlecockMode;
+  shuttlecockQty: number;
+  shuttlecockUnitPrice: number;
+  extraFee: number;
+  notes: string;
+}
+
+export interface UpdateExpenseParticipantInput {
+  isExempt?: boolean;
+  isPaid?: boolean;
+}
+
+export interface SessionSnapshotDto {
+  session: SessionDto;
+  players: SessionPlayerDto[];
+  rounds: RoundDto[];
+  leaderboard: SessionLeaderboardEntry[];
+  expense: SessionExpenseResponse;
+}
+
+// --- Session Create / Update / Mutation Inputs ---
+
+export interface SessionPlayerSeedInput {
+  playerId?: string | null;
+  displayName?: string;
+  gender?: Gender | null;
+  skillLevel?: number;
+}
+
+export interface CreateSessionInput {
+  clubId?: string | null;
+  title: string;
+  format: SessionFormat;
+  genderRule?: GenderRule;
+  scheduleMode: ScheduleMode;
+  courtCount: number;
+  targetScore?: number;
+  totalRounds?: number | null;
+  skillBalancing?: boolean;
+  avoidRepeats?: boolean;
+  fairBenchRotation?: boolean;
+  players: SessionPlayerSeedInput[];
+  generateFirstRound?: boolean;
+}
+
+export interface UpdateSessionInput {
+  title?: string;
+  status?: SessionStatus;
+  genderRule?: GenderRule;
+  courtCount?: number;
+  targetScore?: number;
+  totalRounds?: number | null;
+  skillBalancing?: boolean;
+  avoidRepeats?: boolean;
+  fairBenchRotation?: boolean;
+}
+
+export interface AddSessionPlayerInput {
+  playerId?: string | null;
+  displayName?: string;
+  gender?: Gender | null;
+  skillLevel?: number;
+}
+
+export interface UpdateSessionPlayerInput {
+  status?: SessionPlayerStatus;
+  displayName?: string;
+  gender?: Gender | null;
+  skillLevel?: number;
+}
+
+export interface SwapPlayersInput {
+  playerAId: string;
+  playerBId: string;
+}
+
+export interface UpdateMatchScoreInput {
+  teamAScore: number;
+  teamBScore: number;
+  allowAmericanoOverride?: boolean;
+}
+
+// --- Matchmaking Engine ---
+
+export interface MatchmakingPlayer {
+  id: string;
+  gender: Gender | null;
+  skillLevel: number;
+  status: SessionPlayerStatus;
+  joinRound: number;
+  joinPlayOffset: number;
+}
+
+export interface MatchmakingConfig {
+  format: SessionFormat;
+  genderRule: GenderRule;
+  scheduleMode: ScheduleMode;
+  courtCount: number;
+  skillBalancing: boolean;
+  avoidRepeats: boolean;
+  fairBenchRotation: boolean;
+}
+
+export interface HistoricalMatch {
+  courtNumber: number;
+  teamA: string[];
+  teamB: string[];
+}
+
+export interface HistoricalRound {
+  roundNumber: number;
+  matches: HistoricalMatch[];
+  bench: string[];
+}
+
+export interface GeneratedMatch {
+  courtNumber: number;
+  teamA: string[];
+  teamB: string[];
+}
+
+export interface GeneratedRound {
+  roundNumber: number;
+  reshuffleNonce: number;
+  matches: GeneratedMatch[];
+  bench: string[];
+  warnings: RoundWarning[];
+}
+
+// --- Backup Envelope (Schema Version 1) ---
+
+export interface BackupClubRow {
+  id: string;
+  name: string;
+  default_currency: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackupPlayerRow {
+  id: string;
+  club_id: string;
+  name: string;
+  gender: Gender | null;
+  skill_level: number;
+  is_archived: 0 | 1;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackupSessionRow {
+  id: string;
+  club_id: string | null;
+  title: string;
+  status: SessionStatus;
+  format: SessionFormat;
+  gender_rule: GenderRule;
+  schedule_mode: ScheduleMode;
+  court_count: number;
+  target_score: number;
+  total_rounds: number | null;
+  skill_balancing: 0 | 1;
+  avoid_repeats: 0 | 1;
+  fair_bench_rotation: 0 | 1;
+  started_at: string;
+  ended_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackupSessionPlayerRow {
+  id: string;
+  session_id: string;
+  player_id: string | null;
+  display_name: string;
+  gender: Gender | null;
+  skill_level: number;
+  status: SessionPlayerStatus;
+  join_round: number;
+  join_play_offset: number;
+  created_at: string;
+}
+
+export interface BackupRoundRow {
+  id: string;
+  session_id: string;
+  round_number: number;
+  status: RoundStatus;
+  reshuffle_nonce: number;
+  warnings_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackupMatchRow {
+  id: string;
+  round_id: string;
+  court_number: number;
+  team_a_p1_id: string;
+  team_a_p2_id: string | null;
+  team_b_p1_id: string;
+  team_b_p2_id: string | null;
+  team_a_score: number | null;
+  team_b_score: number | null;
+  status: MatchStatus;
+  updated_at: string;
+}
+
+export interface BackupRoundBenchRow {
+  round_id: string;
+  session_player_id: string;
+}
+
+export interface BackupSessionExpenseRow {
+  id: string;
+  session_id: string;
+  currency: string;
+  court_fee: number;
+  shuttlecock_mode: ShuttlecockMode;
+  shuttlecock_qty: number;
+  shuttlecock_unit_price: number;
+  extra_fee: number;
+  notes: string;
+  updated_at: string;
+}
+
+export interface BackupExpenseParticipantRow {
+  expense_id: string;
+  session_player_id: string;
+  is_exempt: 0 | 1;
+  is_paid: 0 | 1;
+  updated_at: string;
+}
+
+export interface BackupDataV1 {
+  clubs: BackupClubRow[];
+  players: BackupPlayerRow[];
+  sessions: BackupSessionRow[];
+  sessionPlayers: BackupSessionPlayerRow[];
+  rounds: BackupRoundRow[];
+  matches: BackupMatchRow[];
+  roundBenches: BackupRoundBenchRow[];
+  sessionExpenses: BackupSessionExpenseRow[];
+  expenseParticipants: BackupExpenseParticipantRow[];
+}
+
+export interface BackupEnvelopeV1 {
+  schemaVersion: 1;
+  exportedAt: string;
+  app: 'badminton-random-match';
+  data: BackupDataV1;
+}

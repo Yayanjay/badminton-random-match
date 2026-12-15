@@ -1,0 +1,767 @@
+# Badminton Random Match — Technical Specification & Architecture (v1.0)
+
+**Linear Ticket:** `ZAY-26`  
+**License:** MIT (100% Free & Open Source, zero telemetry, zero monetization)  
+**Repository:** `https://github.com/Yayanjay/badminton-random-match`
+
+---
+
+## 1. Overview & Stack
+
+**Badminton Random Match** is a mobile-first, bilingual (Indonesian + English) Progressive Web App (PWA) for organizing badminton *mabar* (open-play) sessions across 1 to 6 courts. Public visitors view live court assignments, scores, leaderboards, session history, and cost splits read-only, while a club host unlocks write controls using a single `HOST_PIN` environment variable.
+
+A single TypeScript codebase deploys to two self-hosted targets with zero ORM and identical raw SQL migrations:
+1. **Cloudflare Workers + Cloudflare D1** ($0 serverless SQLite edge hosting).
+2. **Self-Hosted VPS (Docker + local SQLite `.db` file in WAL mode)** with a persistent volume mount (`./data:/app/data`).
+
+### Tech Stack
+- **Frontend:** Svelte 5 + Vite + TypeScript + `vite-plugin-pwa` (mobile-first responsive UI, bilingual `id`/`en` dictionary, lightweight polling for live courtside sync).
+- **Backend API:** Hono (TypeScript) serving both `/api/*` REST endpoints and the built Svelte static assets.
+  - **Cloudflare Workers runtime:** Standard Workers `fetch` handler + Workers Static Assets + D1 binding.
+  - **VPS Docker runtime:** Node.js 22 LTS + `@hono/node-server` + `better-sqlite3` (WAL mode).
+- **Database:** SQLite 3 (parameterized raw SQL only, no ORM), accessed via a thin `DbAdapter` interface (`D1Adapter` and `BetterSqliteAdapter`).
+- **Auth & Crypto:** Web Crypto API (`crypto.subtle` for SHA-256 + HMAC-SHA256 signed session cookies) working identically on Cloudflare Workers and Node.js 22+.
+- **Testing:** Vitest (unit tests for matchmaking engine, dual-adapter SQL parity, auth crypto, and API contract tests).
+
+---
+
+## 2. Key Technical Trade-offs & Runtime Options
+
+| Decision Area | Chosen Approach *(Recommended)* | Alternative Considered | Rationale & Trade-offs |
+| :--- | :--- | :--- | :--- |
+| **API + Frontend Packaging** | **Hono API + Svelte 5 (Vite PWA)** | SvelteKit with dual adapters | Hono runs natively on Cloudflare Workers and Node.js with zero framework adapter friction, keeping static PWA assets and API routes in one small repo. |
+| **Database Abstraction** | **Raw SQL + `DbAdapter` (`query`, `execute`, `batch`)** | ORM (Drizzle / Prisma) | Satisfies strict raw-SQL requirement, zero runtime overhead, easy security audit for parameterized queries, and atomic `batch()` parity across D1 and local SQLite. |
+| **Live Multi-Device Sync** | **Lightweight HTTP Polling (5s active / paused when hidden) + `ETag`** | WebSockets / Durable Objects | Works identically on Cloudflare Workers free tier (no Durable Objects cost) and VPS Docker, uses minimal requests, and handles flaky GOR mobile networks gracefully. |
+| **Host Auth** | **Single `HOST_PIN` + HMAC-SHA256 `HttpOnly` Cookie** | User accounts / JWT in `localStorage` | Zero user management, immune to XSS token theft (`HttpOnly`), stateless across edge isolates, and fails closed if `HOST_PIN` is unset. |
+| **Matchmaking Execution** | **Pure TypeScript Engine in `src/shared/matchmaking/`** | SQL-based or frontend-only logic | Server-side execution guarantees single source of truth in SQLite while keeping the algorithm pure, deterministic (seeded), and unit-testable in milliseconds. |
+
+---
+
+## 3. Project Structure & Runtime Adapter Design
+
+### Concrete Directory Structure
+```text
+badminton-random-match/
+├── docs/
+│   └── ARCHITECTURE.md              # This specification
+├── migrations/
+│   └── 0001_initial_schema.sql      # Shared raw SQLite DDL (D1 + VPS compatible)
+├── src/
+│   ├── shared/                      # Pure TS shared between API & Frontend
+│   │   ├── types.ts                 # Domain DTOs, API request/response types
+│   │   ├── validation.ts            # Input bounds, backup schema validator
+│   │   └── matchmaking/
+│   │       ├── engine.ts            # Round, Full Schedule & Americano generator
+│   │       ├── scoring.ts           # Penalty function & gender fallback logic
+│   │       ├── swap.ts              # 2-player swap & warning re-evaluator
+│   │       └── prng.ts              # Seeded Mulberry32 PRNG for determinism
+│   ├── server/
+│   │   ├── app.ts                   # Hono app factory createApp(deps)
+│   │   ├── db/
+│   │   │   ├── adapter.ts           # DbAdapter interface & SqlStatement type
+│   │   │   ├── d1-adapter.ts        # Cloudflare D1 implementation
+│   │   │   ├── sqlite-adapter.ts    # VPS better-sqlite3 WAL implementation
+│   │   │   └── migrate.ts           # Idempotent SQL migration runner (VPS)
+│   │   ├── auth/
+│   │   │   ├── pin.ts               # Constant-time PIN verify + HMAC cookie
+│   │   │   └── rate-limit.ts        # Sliding-window IP rate limiter
+│   │   ├── repositories/            # Parameterized raw SQL repositories
+│   │   │   ├── clubs.repo.ts
+│   │   │   ├── sessions.repo.ts
+│   │   │   ├── rounds.repo.ts
+│   │   │   ├── expenses.repo.ts
+│   │   │   ├── stats.repo.ts
+│   │   │   └── backup.repo.ts
+│   │   ├── routes/                  # Hono route modules
+│   │   │   ├── auth.routes.ts
+│   │   │   ├── clubs.routes.ts
+│   │   │   ├── sessions.routes.ts
+│   │   │   ├── rounds.routes.ts
+│   │   │   ├── expenses.routes.ts
+│   │   │   ├── stats.routes.ts
+│   │   │   └── backup.routes.ts
+│   │   ├── entry-worker.ts          # Cloudflare Workers entrypoint
+│   │   └── entry-node.ts            # VPS Node.js Docker entrypoint
+│   └── web/                         # Svelte 5 + Vite PWA
+│       ├── index.html
+│       ├── main.ts
+│       ├── App.svelte
+│       ├── lib/
+│       │   ├── api.ts               # Typed fetch client + polling helper
+│       │   ├── i18n/                # id.json, en.json, reactive locale store
+│       │   └── stores/              # Host auth state, active session store
+│       └── components/              # Courts, Roster, Config, Leaderboard, Cost
+├── tests/
+│   ├── matchmaking.test.ts          # Edge cases: odd players, gender, Americano
+│   ├── adapter-parity.test.ts       # Raw SQL & batch() parity tests
+│   └── api-auth.test.ts             # HOST_PIN, fail-closed, rate-limit, backup
+├── Dockerfile                       # Multi-stage Node 22 Alpine build
+├── docker-compose.yml               # VPS deployment with ./data:/app/data
+├── wrangler.toml                    # Cloudflare Workers + D1 + Static Assets
+├── .env.example                     # HOST_PIN, SESSION_SECRET, PORT, DB_PATH
+├── LICENSE                          # MIT License
+├── CONTRIBUTING.md
+└── README.md                        # Quickstart for CF Workers & VPS Docker
+```
+
+### Dual Runtime `DbAdapter` Interface
+To guarantee atomic multi-statement writes on both Cloudflare D1 (which uses `d1.batch()` instead of raw `BEGIN/COMMIT`) and local SQLite (which uses `BEGIN IMMEDIATE ... COMMIT`), all repositories depend strictly on `DbAdapter`:
+
+```ts
+export type SqlParam = string | number | null;
+
+export interface SqlStatement {
+  sql: string;
+  params?: SqlParam[];
+}
+
+export interface DbAdapter {
+  /** Execute a SELECT returning all matching rows */
+  query<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T[]>;
+
+  /** Execute a SELECT returning the first row or null */
+  queryOne<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T | null>;
+
+  /** Execute a single INSERT / UPDATE / DELETE */
+  execute(sql: string, params?: SqlParam[]): Promise<{ changes: number }>;
+
+  /**
+   * Execute multiple statements atomically in one transaction.
+   * - Cloudflare D1: maps to env.DB.batch([...])
+   * - VPS SQLite: wraps in db.transaction(() => { ... })() (BEGIN IMMEDIATE)
+   */
+  batch(statements: SqlStatement[]): Promise<void>;
+}
+```
+
+- **VPS SQLite Startup Pragmas (`sqlite-adapter.ts`):**
+  ```sql
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+  ```
+- **Cloudflare D1 Notes (`d1-adapter.ts`):**
+  - Migrations are applied via `wrangler d1 migrations apply DB --remote` (and `--local` for dev).
+  - Foreign keys are enforced by D1 automatically; all multi-table mutations (creating a session, generating rounds, swapping players, importing backups) use `batch()`.
+
+---
+
+## 4. System Architecture Topology
+
+```mermaid
+flowchart LR
+    subgraph Clients["Mobile & Desktop Browsers (Svelte 5 PWA)"]
+        V["Players (Read-Only Live View)"]
+        H["Club Host (Unlocked via HOST_PIN)"]
+    end
+
+    subgraph CF["Deployment Option A: Cloudflare Workers ($0)"]
+        CFW["Workers Static Assets + Hono API"]
+        D1[("Cloudflare D1 (Serverless SQLite)")]
+        CFW -->|"D1Adapter"| D1
+    end
+
+    subgraph VPS["Deployment Option B: Self-Hosted VPS (Docker)"]
+        RP["Reverse Proxy (Caddy / Nginx HTTPS)"]
+        NODE["Node 22 Container (Static Assets + Hono API)"]
+        SQLITE[("SQLite File (badminton.db, WAL)")]
+        VOL["Mounted Volume (./data:/app/data)"]
+        RP --> NODE
+        NODE -->|"BetterSqliteAdapter"| SQLITE
+        SQLITE -.-> VOL
+    end
+
+    V -->|"GET /api/* (5s Poll + ETag)"| CFW
+    H -->|"POST/PATCH/DELETE + Cookie"| CFW
+    V -->|"GET /api/* (5s Poll + ETag)"| RP
+    H -->|"POST/PATCH/DELETE + Cookie"| RP
+```
+
+---
+
+## 5. Database Schema (ERD & SQLite DDL)
+
+### Entity Relationship Diagram
+
+```mermaid
+erDiagram
+    clubs ||--o{ players : has
+    clubs ||--o{ sessions : hosts
+    sessions ||--o{ session_players : includes
+    players ||--o{ session_players : joins
+    sessions ||--o{ rounds : schedules
+    rounds ||--o{ matches : assigns
+    rounds ||--o{ round_benches : benches
+    session_players ||--o{ round_benches : sits_out
+    sessions ||--o| session_expenses : tracks
+    session_expenses ||--o{ expense_participants : splits
+    session_players ||--o{ expense_participants : owes
+
+    clubs {
+        text id PK
+        text name
+        text default_currency
+        text created_at
+        text updated_at
+    }
+
+    players {
+        text id PK
+        text club_id FK
+        text name
+        text gender
+        integer skill_level
+        integer is_archived
+        text created_at
+        text updated_at
+    }
+
+    sessions {
+        text id PK
+        text club_id FK
+        text title
+        text status
+        text format
+        text gender_rule
+        text schedule_mode
+        integer court_count
+        integer target_score
+        integer total_rounds
+        integer skill_balancing
+        integer avoid_repeats
+        integer fair_bench_rotation
+        text started_at
+        text ended_at
+        text created_at
+        text updated_at
+    }
+
+    session_players {
+        text id PK
+        text session_id FK
+        text player_id FK
+        text display_name
+        text gender
+        integer skill_level
+        text status
+        integer join_round
+        integer join_play_offset
+        text created_at
+    }
+
+    rounds {
+        text id PK
+        text session_id FK
+        integer round_number
+        text status
+        integer reshuffle_nonce
+        text warnings_json
+        text created_at
+        text updated_at
+    }
+
+    matches {
+        text id PK
+        text round_id FK
+        integer court_number
+        text team_a_p1_id FK
+        text team_a_p2_id FK
+        text team_b_p1_id FK
+        text team_b_p2_id FK
+        integer team_a_score
+        integer team_b_score
+        text status
+        text updated_at
+    }
+
+    round_benches {
+        text round_id FK
+        text session_player_id FK
+    }
+
+    session_expenses {
+        text id PK
+        text session_id FK
+        text currency
+        integer court_fee
+        integer shuttlecock_mode
+        integer shuttlecock_qty
+        integer shuttlecock_unit_price
+        integer extra_fee
+        text notes
+        text updated_at
+    }
+
+    expense_participants {
+        text expense_id FK
+        text session_player_id FK
+        integer is_exempt
+        integer is_paid
+        integer custom_share
+        text updated_at
+    }
+```
+
+### Raw SQLite DDL (`migrations/0001_initial_schema.sql`)
+Compatible with both **Cloudflare D1** and **VPS SQLite 3 (WAL mode)**:
+
+```sql
+-- 0001_initial_schema.sql
+-- Compatible with Cloudflare D1 and SQLite 3 (WAL mode)
+
+CREATE TABLE IF NOT EXISTS clubs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 80),
+    default_currency TEXT NOT NULL DEFAULT 'IDR' CHECK (length(default_currency) BETWEEN 1 AND 8),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS players (
+    id TEXT PRIMARY KEY,
+    club_id TEXT NOT NULL REFERENCES clubs(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 60),
+    gender TEXT CHECK (gender IN ('M', 'F') OR gender IS NULL),
+    skill_level INTEGER NOT NULL DEFAULT 3 CHECK (skill_level BETWEEN 1 AND 5),
+    is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_players_club ON players(club_id, is_archived);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    club_id TEXT REFERENCES clubs(id) ON DELETE SET NULL,
+    title TEXT NOT NULL CHECK (length(trim(title)) BETWEEN 1 AND 100),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed')),
+    format TEXT NOT NULL CHECK (format IN ('doubles', 'singles')),
+    gender_rule TEXT NOT NULL DEFAULT 'any' CHECK (gender_rule IN ('any', 'mixed', 'mens', 'womens')),
+    schedule_mode TEXT NOT NULL CHECK (schedule_mode IN ('round_by_round', 'full_schedule', 'americano')),
+    court_count INTEGER NOT NULL CHECK (court_count BETWEEN 1 AND 6),
+    target_score INTEGER NOT NULL DEFAULT 21 CHECK (target_score BETWEEN 1 AND 99),
+    total_rounds INTEGER CHECK (total_rounds IS NULL OR total_rounds BETWEEN 1 AND 20),
+    skill_balancing INTEGER NOT NULL DEFAULT 1 CHECK (skill_balancing IN (0, 1)),
+    avoid_repeats INTEGER NOT NULL DEFAULT 1 CHECK (avoid_repeats IN (0, 1)),
+    fair_bench_rotation INTEGER NOT NULL DEFAULT 1 CHECK (fair_bench_rotation IN (0, 1)),
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_status_date ON sessions(status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_club ON sessions(club_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS session_players (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    player_id TEXT REFERENCES players(id) ON DELETE SET NULL,
+    display_name TEXT NOT NULL CHECK (length(trim(display_name)) BETWEEN 1 AND 60),
+    gender TEXT CHECK (gender IN ('M', 'F') OR gender IS NULL),
+    skill_level INTEGER NOT NULL DEFAULT 3 CHECK (skill_level BETWEEN 1 AND 5),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'resting', 'left')),
+    join_round INTEGER NOT NULL DEFAULT 1 CHECK (join_round >= 1),
+    join_play_offset INTEGER NOT NULL DEFAULT 0 CHECK (join_play_offset >= 0),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_players_session ON session_players(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_session_players_player ON session_players(player_id);
+
+CREATE TABLE IF NOT EXISTS rounds (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    round_number INTEGER NOT NULL CHECK (round_number >= 1),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_progress', 'completed')),
+    reshuffle_nonce INTEGER NOT NULL DEFAULT 0 CHECK (reshuffle_nonce >= 0),
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (session_id, round_number)
+);
+CREATE INDEX IF NOT EXISTS idx_rounds_session ON rounds(session_id, round_number);
+
+CREATE TABLE IF NOT EXISTS matches (
+    id TEXT PRIMARY KEY,
+    round_id TEXT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+    court_number INTEGER NOT NULL CHECK (court_number BETWEEN 1 AND 6),
+    team_a_p1_id TEXT NOT NULL REFERENCES session_players(id) ON DELETE CASCADE,
+    team_a_p2_id TEXT REFERENCES session_players(id) ON DELETE CASCADE,
+    team_b_p1_id TEXT NOT NULL REFERENCES session_players(id) ON DELETE CASCADE,
+    team_b_p2_id TEXT REFERENCES session_players(id) ON DELETE CASCADE,
+    team_a_score INTEGER CHECK (team_a_score IS NULL OR team_a_score BETWEEN 0 AND 99),
+    team_b_score INTEGER CHECK (team_b_score IS NULL OR team_b_score BETWEEN 0 AND 99),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'completed')),
+    updated_at TEXT NOT NULL,
+    UNIQUE (round_id, court_number)
+);
+CREATE INDEX IF NOT EXISTS idx_matches_round ON matches(round_id, court_number);
+
+CREATE TABLE IF NOT EXISTS round_benches (
+    round_id TEXT NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+    session_player_id TEXT NOT NULL REFERENCES session_players(id) ON DELETE CASCADE,
+    PRIMARY KEY (round_id, session_player_id)
+);
+
+CREATE TABLE IF NOT EXISTS session_expenses (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+    currency TEXT NOT NULL DEFAULT 'IDR' CHECK (length(currency) BETWEEN 1 AND 8),
+    court_fee INTEGER NOT NULL DEFAULT 0 CHECK (court_fee >= 0),
+    shuttlecock_mode TEXT NOT NULL DEFAULT 'unit' CHECK (shuttlecock_mode IN ('unit', 'tube')),
+    shuttlecock_qty INTEGER NOT NULL DEFAULT 0 CHECK (shuttlecock_qty >= 0),
+    shuttlecock_unit_price INTEGER NOT NULL DEFAULT 0 CHECK (shuttlecock_unit_price >= 0),
+    extra_fee INTEGER NOT NULL DEFAULT 0 CHECK (extra_fee >= 0),
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS expense_participants (
+    expense_id TEXT NOT NULL REFERENCES session_expenses(id) ON DELETE CASCADE,
+    session_player_id TEXT NOT NULL REFERENCES session_players(id) ON DELETE CASCADE,
+    is_exempt INTEGER NOT NULL DEFAULT 0 CHECK (is_exempt IN (0, 1)),
+    is_paid INTEGER NOT NULL DEFAULT 0 CHECK (is_paid IN (0, 1)),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (expense_id, session_player_id)
+);
+```
+
+### Key Data Integrity Rules
+- **Snapshot Isolation:** `session_players` copies `display_name`, `gender`, and `skill_level` from `players` at session join time, so renaming or archiving a club player later never corrupts historical session records.
+- **No Floating-Point Money:** All monetary amounts (`court_fee`, `shuttlecock_unit_price`, `extra_fee`) are stored as non-negative integers. Per-player split is derived deterministically: `totalCost = court_fee + (shuttlecock_qty * shuttlecock_unit_price) + extra_fee`, divided by non-exempt participant count, rounded up to the nearest `500` for `IDR` (or `1` for other currencies) when computing display share, while also returning the exact unrounded total.
+- **Singles vs. Doubles Slots:** For `format = 'singles'`, `team_a_p2_id` and `team_b_p2_id` are `NULL`. For `format = 'doubles'`, all 4 player IDs are non-null and distinct within a round.
+- **Derived Leaderboards:** Session and all-time leaderboards are computed from completed `matches` (`status = 'completed'`) via parameterized SQL aggregation, so editing a typo in a score immediately recalculates standings with zero stale cache drift.
+- **Atomic Writes:** Round generation, reshuffling, 2-player swaps, and JSON backup imports execute inside `db.batch()`.
+
+---
+
+## 6. Core Sequence Flows
+
+### 6.1 Host PIN Authentication & Write Protection
+
+```mermaid
+sequenceDiagram
+    actor H as Club Host
+    participant FE as Svelte PWA
+    participant API as Hono API
+    participant RL as Rate Limiter
+
+    H->>FE: Enter HOST_PIN
+    FE->>API: POST /api/auth/unlock { pin }
+    API->>RL: Check IP attempts (max 5 / 15 min)
+    alt Rate limit exceeded
+        RL-->>API: Blocked
+        API-->>FE: 429 Too Many Requests (Retry-After)
+    else Allowed
+        API->>API: Check env.HOST_PIN exists (fail closed if missing)
+        API->>API: Constant-time SHA-256 compare(pin, HOST_PIN)
+        alt Invalid PIN
+            API-->>FE: 401 Unauthorized { code: "INVALID_PIN" }
+        else Valid PIN
+            API->>API: Sign payload (exp, nonce) with HMAC-SHA256
+            API-->>FE: 200 OK + Set-Cookie: brm_host=... (HttpOnly, SameSite=Lax)
+            FE->>H: Host controls unlocked
+        end
+    end
+```
+
+### 6.2 Round Generation, Manual Swap, Live Score Entry & Polling
+
+```mermaid
+sequenceDiagram
+    actor H as Club Host
+    actor P as Players (Phones)
+    participant FE as Svelte PWA
+    participant API as Hono API
+    participant ENG as Matchmaking Engine
+    participant DB as SQLite / D1
+
+    H->>FE: Tap "Generate Round"
+    FE->>API: POST /api/sessions/:id/rounds/generate (Cookie)
+    API->>DB: Load session config, active players, prior rounds
+    API->>ENG: generateNextRound(state, config)
+    ENG-->>API: courts[], bench[], warnings[]
+    API->>DB: batch(INSERT round, INSERT matches, INSERT benches)
+    API-->>FE: 201 Created { round }
+
+    opt Pre-Start Courtside Adjustment
+        H->>FE: Tap Player A then Player B
+        FE->>API: POST /api/sessions/:id/rounds/:roundId/swap
+        API->>DB: batch(UPDATE matches / round_benches)
+        API-->>FE: 200 OK { round }
+    end
+
+    loop Every 5s while tab visible
+        P->>API: GET /api/sessions/:id (If-None-Match: ETag)
+        alt Unchanged
+            API-->>P: 304 Not Modified
+        else Updated
+            API-->>P: 200 OK { session, rounds, leaderboard }
+        end
+    end
+
+    H->>FE: Enter Court 1 score (21-17)
+    FE->>API: PATCH /api/matches/:matchId/score { teamAScore: 21, teamBScore: 17 }
+    API->>DB: batch(UPDATE match, UPDATE round status, UPDATE session.updated_at)
+    API-->>FE: 200 OK { match, leaderboard }
+```
+
+---
+
+## 7. REST / JSON API Contracts (v1)
+
+### Conventions & Access Rules
+- **Base Path:** `/api`
+- **Public Read-Only (`GET`):** All `GET` routes except `GET /api/backup/export` are public (no cookie required) so players can open the club URL on their phones.
+- **Host-Protected (`POST`, `PATCH`, `DELETE`, `GET /api/backup/export`):** Require a valid `brm_host` signed cookie; otherwise return `401 Unauthorized`.
+- **Fail Closed:** If `HOST_PIN` is not configured in the environment (or shorter than 4 chars), `/api/auth/unlock` and all write routes return `503 Service Unavailable` with `{ error: { code: "HOST_PIN_NOT_CONFIGURED", message: "..." } }`.
+- **Live Polling Strategy:** `GET /api/sessions/active` and `GET /api/sessions/:id` emit a weak `ETag` derived from `sessions.updated_at` (plus latest round/match/expense timestamp). Clients poll every **5 seconds** while `document.visibilityState === 'visible'`, sending `If-None-Match` so idle polls return `304 Not Modified` with zero JSON payload.
+
+### Standard Error Envelope
+```json
+{
+  "error": {
+    "code": "INSUFFICIENT_PLAYERS",
+    "message": "At least 4 active players are required for Doubles.",
+    "details": { "required": 4, "active": 3 }
+  }
+}
+```
+
+### Endpoint Catalog
+
+#### 7.1 Auth (`/api/auth`)
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/auth/status` | Public | Returns `{ isHost: boolean, pinConfigured: boolean }` | `200` |
+| `POST` | `/api/auth/unlock` | Public | `{ pin: string }` -> verifies PIN, sets `brm_host` cookie (12h TTL) | `200`, `401`, `429`, `503` |
+| `POST` | `/api/auth/lock` | Public | Clears `brm_host` cookie | `200` |
+
+#### 7.2 Clubs & Rosters (`/api/clubs`)
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/clubs` | Public | List all clubs with active player counts | `200` |
+| `POST` | `/api/clubs` | Host | `{ name, defaultCurrency? }` | `201`, `400`, `401` |
+| `PATCH` | `/api/clubs/:clubId` | Host | `{ name?, defaultCurrency? }` | `200`, `404` |
+| `DELETE` | `/api/clubs/:clubId` | Host | Deletes club and its roster (past sessions keep `club_id = NULL`) | `204`, `404` |
+| `GET` | `/api/clubs/:clubId/players` | Public | List club players (`?includeArchived=false`) | `200`, `404` |
+| `POST` | `/api/clubs/:clubId/players` | Host | `{ name, gender?: "M"|"F"|null, skillLevel: 1..5 }` (supports single or batch array) | `201`, `400` |
+| `PATCH` | `/api/players/:playerId` | Host | `{ name?, gender?, skillLevel?, isArchived? }` | `200`, `404` |
+| `DELETE` | `/api/players/:playerId` | Host | Soft-archive or hard-delete if unused | `204`, `404` |
+
+#### 7.3 Sessions & Mid-Session Roster (`/api/sessions`)
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/sessions` | Public | List sessions (`?status=active|completed&clubId=&limit=20&offset=0`) | `200` |
+| `GET` | `/api/sessions/:id` | Public | Full live session snapshot (config, players, rounds, matches, benches, leaderboard, expense). Supports `ETag` / `304`. | `200`, `304`, `404` |
+| `POST` | `/api/sessions` | Host | Create session + seed `session_players`; if `full_schedule`, pre-generates `totalRounds` atomically. | `201`, `400` |
+| `PATCH` | `/api/sessions/:id` | Host | Update title, config toggles, or mark `status: "completed"` (`ended_at` set). | `200`, `400`, `404` |
+| `DELETE` | `/api/sessions/:id` | Host | Delete session and all child rounds/matches/expenses. | `204`, `404` |
+| `POST` | `/api/sessions/:id/players` | Host | Add late joiner `{ playerId?, displayName, gender?, skillLevel }` (sets `join_play_offset` automatically). | `201`, `400` |
+| `PATCH` | `/api/sessions/:id/players/:spId` | Host | Update mid-session status `{ status: "active"|"resting"|"left", skillLevel?, gender? }`. | `200`, `404` |
+
+#### 7.4 Rounds, Matchmaking, Swap & Scoring
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `POST` | `/api/sessions/:id/rounds/generate` | Host | Generate next round dynamically (or regenerate unstarted future rounds in `full_schedule`). | `201`, `400`, `409` |
+| `POST` | `/api/sessions/:id/rounds/:roundId/reshuffle` | Host | Increment `reshuffle_nonce` and regenerate an unstarted (`pending`) round. | `200`, `409` |
+| `POST` | `/api/sessions/:id/rounds/:roundId/swap` | Host | `{ playerAId: string, playerBId: string }` — swap any two `session_player` positions (court-to-court, team-to-team, or court-to-bench) while `pending`. | `200`, `400`, `409` |
+| `PATCH` | `/api/matches/:matchId/score` | Host | `{ teamAScore: number, teamBScore: number, allowAmericanoOverride?: boolean }` — marks match `completed` (editable anytime) and auto-updates parent round status. | `200`, `400`, `404` |
+
+#### 7.5 Cost & Shuttlecock Splitter
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/sessions/:id/expense` | Public | Returns expense config, participant payment statuses, total cost, and calculated per-player share. | `200`, `404` |
+| `PUT` | `/api/sessions/:id/expense` | Host | Upsert `{ currency, courtFee, shuttlecockMode, shuttlecockQty, shuttlecockUnitPrice, extraFee, notes }`. | `200`, `400` |
+| `PATCH` | `/api/sessions/:id/expense/participants/:spId` | Host | Toggle `{ isExempt?: boolean, isPaid?: boolean }`. | `200`, `404` |
+
+#### 7.6 Leaderboards & Stats
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/sessions/:id/leaderboard` | Public | Computed session standings (Standard or Americano sorting). | `200`, `404` |
+| `GET` | `/api/stats/leaderboard` | Public | All-time club leaderboard (`?clubId=&format=doubles|singles|all`). Aggregates across completed sessions for linked `player_id`s. | `200` |
+
+#### 7.7 Versioned JSON Export & Import Backup
+| Method | Path | Access | Request / Behavior | Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/backup/export` | Host | Downloads `brm-backup-YYYY-MM-DD.json` (`schemaVersion: 1`) containing all tables. | `200`, `401` |
+| `POST` | `/api/backup/import` | Host | Validates `schemaVersion === 1`, FK integrity, and max size (`5 MB`), then replaces all tables atomically via `db.batch()`. | `200`, `400`, `413` |
+
+### Example Payloads
+
+**`GET /api/sessions/:id` (Abbreviated Primary Response)**
+```json
+{
+  "session": {
+    "id": "0195c8a1-...",
+    "clubId": "0195c800-...",
+    "title": "GOR Senayan Selasa",
+    "status": "active",
+    "format": "doubles",
+    "genderRule": "mixed",
+    "scheduleMode": "round_by_round",
+    "courtCount": 2,
+    "targetScore": 21,
+    "rules": {
+      "skillBalancing": true,
+      "avoidRepeats": true,
+      "fairBenchRotation": true
+    },
+    "updatedAt": "2026-12-14T12:30:00.000Z"
+  },
+  "players": [
+    { "id": "sp-1", "playerId": "p-1", "displayName": "Budi", "gender": "M", "skillLevel": 4, "status": "active" }
+  ],
+  "rounds": [
+    {
+      "id": "rnd-1",
+      "roundNumber": 1,
+      "status": "pending",
+      "reshuffleNonce": 0,
+      "warnings": [
+        { "code": "GENDER_FALLBACK", "courtNumber": 2, "messageKey": "warnings.gender_fallback_mixed" }
+      ],
+      "matches": [
+        {
+          "id": "m-1",
+          "courtNumber": 1,
+          "teamA": ["sp-1", "sp-2"],
+          "teamB": ["sp-3", "sp-4"],
+          "teamAScore": null,
+          "teamBScore": null,
+          "status": "pending"
+        }
+      ],
+      "bench": ["sp-9", "sp-10"]
+    }
+  ],
+  "leaderboard": [
+    {
+      "sessionPlayerId": "sp-1",
+      "displayName": "Budi",
+      "gamesPlayed": 3,
+      "wins": 2,
+      "losses": 1,
+      "pointsFor": 58,
+      "pointsAgainst": 49,
+      "pointDiff": 9,
+      "americanoPoints": 58
+    }
+  ]
+}
+```
+
+**Versioned JSON Backup Envelope (`GET /api/backup/export` & `POST /api/backup/import`)**
+```json
+{
+  "schemaVersion": 1,
+  "exportedAt": "2026-12-14T15:00:00.000Z",
+  "app": "badminton-random-match",
+  "data": {
+    "clubs": [],
+    "players": [],
+    "sessions": [],
+    "sessionPlayers": [],
+    "rounds": [],
+    "matches": [],
+    "roundBenches": [],
+    "sessionExpenses": [],
+    "expenseParticipants": []
+  }
+}
+```
+
+---
+
+## 8. Matchmaking Algorithm Specification
+
+The matchmaking engine (`src/shared/matchmaking/`) is a pure, deterministic TypeScript module with zero I/O. Given the active players, session config, prior round history, and a deterministic seed (`hash(sessionId + ":" + roundNumber + ":" + reshuffleNonce)`), it computes optimal court assignments in under 15ms (even at max capacity: 6 courts / 32 players).
+
+### 8.1 Capacity & Eligibility
+1. Filter `session_players` where `status === 'active'`.
+2. `slotsPerCourt = format === 'singles' ? 2 : 4`.
+3. `usableCourts = Math.min(config.courtCount, Math.floor(active.length / slotsPerCourt))`.
+4. If `usableCourts === 0`, throw `INSUFFICIENT_PLAYERS`.
+5. `playingCount = usableCourts * slotsPerCourt`. Remaining `active.length - playingCount` players go to `bench`.
+
+### 8.2 Fair Bench Rotation & Late-Joiner Handling
+When `fairBenchRotation === true`:
+- For each active player $p$, compute:
+  - `consecutiveSitOuts(p)`: number of consecutive immediately preceding rounds where $p$ was on `round_benches` (for a brand-new late joiner on their arrival round, seed `consecutiveSitOuts = 1` so they play immediately instead of waiting on the bench).
+  - `effectiveGames(p) = actualGamesPlayed(p) + p.joinPlayOffset`.
+    - When a late joiner is added mid-session, `join_play_offset` is set to `min(actualGamesPlayed of currently active players)` so they join the fair rotation without starving existing players for multiple rounds.
+- Sort active players by:
+  1. `consecutiveSitOuts` DESC (players who sat out last round are guaranteed priority)
+  2. `effectiveGames` ASC (fewest games played first)
+  3. Seeded PRNG tie-breaker (shuffled on `reshuffle_nonce` increment)
+- Select the top `playingCount` players to play; the rest are assigned to `bench`.
+- If `fairBenchRotation === false`: shuffle all active players with the seeded PRNG and take the first `playingCount`.
+
+### 8.3 Match Partitioning & Penalty Scoring
+For the selected `playingCount` players, run `K = 250` randomized candidate partitions (using the seeded PRNG) plus a fast 1-pass greedy pairwise swap refinement on the best candidate. Pick the partition with the lowest total `Cost(partition)`.
+
+For each court $c$ with Team A $(a_1, a_2)$ and Team B $(b_1, b_2)$ (or $a_1$ vs $b_1$ in Singles):
+
+| Rule / Factor | Condition | Penalty Weight |
+| :--- | :--- | :--- |
+| **Gender Rule Violation** | Court breaks `mixed`, `mens`, or `womens` rule | `+5000` per violating court |
+| **Consecutive Repeat Partner** | Doubles pair played together in Round $R-1$ | `+1000` (if `avoidRepeats` ON) |
+| **Historical Repeat Partner** | Doubles pair already played together $k$ times | `+250 * k^2` (`+600 * k^2` in Americano) |
+| **Consecutive Repeat Opponent** | Any $(a_i, b_j)$ faced each other in Round $R-1$ | `+120` (if `avoidRepeats` ON) |
+| **Historical Repeat Opponent** | Any $(a_i, b_j)$ faced each other $k$ times | `+40 * k^2` (if `avoidRepeats` ON) |
+| **Team Skill Imbalance** | $\lvert \text{skill}(A) - \text{skill}(B) \rvert$ | `+80 * diff` (if `skillBalancing` ON) |
+| **Court Skill Spread** | $\max(\text{skill on court}) - \min(\text{skill on court})$ | `+15 * spread` (if `skillBalancing` ON) |
+
+### 8.4 Mixed Doubles & Gender Fallback Rules
+- **`mixed` (Doubles):** Valid court requires 1 `M` + 1 `F` on Team A and 1 `M` + 1 `F` on Team B.
+  - Because `+5000` dominates all other penalties, the solver automatically maximizes strict `M+F vs M+F` courts first.
+  - If gender counts are uneven (e.g., 6 M and 2 F for 2 courts), Court 1 gets strict `M+F vs M+F` and Court 2 gracefully falls back to `M+M vs M+M`, emitting `{ code: "GENDER_FALLBACK", courtNumber: 2, messageKey: "warnings.gender_fallback_mixed" }`.
+- **`mens` / `womens`:** Valid court has all players matching the selected gender; any leftover players who can still fill a court produce a fallback open court with `GENDER_FALLBACK` warning rather than stranding players unnecessarily.
+- **`any`:** No gender penalty applied.
+
+### 8.5 Schedule Modes
+- **Round-by-Round (`round_by_round`):** Generates Round $R$ on demand from live active players and historical rounds $1..R-1$.
+- **Full Multi-Round Schedule (`full_schedule`):** Loops `r = 1..totalRounds`, invoking the same engine while updating in-memory play counts, sit-outs, and partner/opponent matrices after each round, and persists all rounds in one atomic `db.batch()`. If a host adds a late joiner or marks a dropout mid-session, they can trigger `POST /api/sessions/:id/rounds/generate` to regenerate only `pending` future rounds while preserving completed rounds.
+- **Americano (`americano`):**
+  - Enforces `avoidRepeats = true` and `fairBenchRotation = true`, with elevated partner-repeat penalty (`+600 * k^2`) to maximize partner variety.
+  - Default score validation checks `teamAScore + teamBScore === session.targetScore` (e.g., 21 or 24 total points), with an explicit `allowAmericanoOverride: true` option for early stops.
+  - Leaderboard awards each player on Team A `+teamAScore` and each player on Team B `+teamBScore`, sorted by `americanoPoints DESC, pointDiff DESC, wins DESC`.
+  - Standard modes (`round_by_round`, `full_schedule`) sort leaderboard by `wins DESC, pointDiff DESC, pointsFor DESC`.
+
+### 8.6 Pre-Start Reshuffle & 2-Player Swap
+- **Guard:** Both endpoints reject with `409 Conflict` (`ROUND_ALREADY_STARTED`) if `round.status !== 'pending'` or any match in the round has scores recorded.
+- **Reshuffle:** Increments `round.reshuffle_nonce`, re-runs the generator with the new seed, and atomically replaces that round's `matches`, `round_benches`, and `warnings_json`.
+- **Manual 2-Player Swap:** Given `(playerAId, playerBId)` belonging to the session:
+  1. Locate each player in the round (either a specific match slot `team_a_p1/p2`, `team_b_p1/p2`, or `round_benches`).
+  2. Swap their slots in memory, re-run the gender-warning check on affected courts, and persist via `db.batch()`.
+
+---
+
+## 9. Security & Edge-Case Requirements
+
+### Security Controls (for `ZAY-37` Audit)
+- **Fail-Closed `HOST_PIN`:** Server refuses all write operations (`503`) if `HOST_PIN` is missing or fewer than 4 characters.
+- **Constant-Time Verification:** Hash both submitted PIN and `env.HOST_PIN` with SHA-256 via `crypto.subtle.digest`, then compare byte-by-byte with XOR accumulation (eliminates length and timing leaks).
+- **Signed Session Cookie:** Cookie value `base64url(payload).base64url(hmacSha256(payload, secret))` where `secret` is `env.SESSION_SECRET` (falling back to HKDF/SHA-256 derived key from `HOST_PIN` + static domain salt). Flags: `HttpOnly; SameSite=Lax; Path=/; Max-Age=43200` (+ `Secure` whenever request protocol is `https:`).
+- **Rate Limiting:** `POST /api/auth/unlock` enforces max **5 failed attempts per 15 minutes per client IP** (`CF-Connecting-IP` on Cloudflare, `X-Forwarded-For` / socket IP on VPS). Returns `429` with `Retry-After`.
+- **SQL Injection Defense:** 100% parameterized queries (`?` placeholders). Zero string interpolation of user input into SQL.
+- **JSON Import Hardening:** Strict `5 MB` body limit, strict `schemaVersion === 1` check, allowlisted table/column mapping, foreign-key referential validation before writing, and atomic `db.batch()` execution so malformed files never leave partial state.
+- **XSS & Headers:** Svelte escapes interpolated text by default; API sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a strict CSP on HTML responses.
+
+### Edge Cases (for `ZAY-38` QA)
+- **Odd / Unbalanced Player Counts:** e.g., 5, 7, 9, 11 players in Doubles (1–3 benched per round) — verify zero consecutive double-benching when `active.length >= 2 * benchCount`.
+- **Court Count Exceeds Players:** e.g., 3 courts configured with only 6 Doubles players — gracefully uses 1 court (4 playing, 2 benched) instead of crashing.
+- **Mid-Session Dropouts:** Dropping below `slotsPerCourt` returns clean `INSUFFICIENT_PLAYERS` warning without losing past match scores or cost split eligibility.
+- **Gender Imbalance:** 7 Men + 1 Woman in Mixed Doubles — forms open fallback courts with explicit bilingual warning badge rather than failing.
+- **Score Edits:** Editing a previously completed match score immediately updates both session leaderboard and all-time club leaderboard.
+- **D1 vs. VPS Parity:** Same `0001_initial_schema.sql` and exported JSON backup must import cleanly from Cloudflare D1 into VPS SQLite and vice versa.
+
+---
+
+## 10. Milestone Plan & Team Ownership
+
+| Milestone | Linear Tickets | Scope | Owner(s) |
+| :--- | :--- | :--- | :--- |
+| **M1: Architecture & Design** | `ZAY-26`, `ZAY-27` | `ARCHITECTURE.md`, mobile-first courtside UI/UX wireframes & design system (ID/EN) | System Architect, UI/UX Designer |
+| **M2: Core Backend & Engine** | `ZAY-28`, `ZAY-29`, `ZAY-30`, `ZAY-31` | Dual SQLite/D1 adapter + migrations, `HOST_PIN` auth + rate-limit, matchmaking engine, rosters/archive/stats/JSON backup APIs | Backend Architect |
+| **M3: Frontend PWA & Packaging** | `ZAY-32`, `ZAY-33`, `ZAY-34`, `ZAY-35`, `ZAY-36` | Svelte 5 PWA shell, bilingual ID/EN, rosters/config, live courts + swap + scoring, leaderboards/history/backup UI, cost splitter, Docker + CF Workers deploy & MIT docs | Frontend Developer |
+| **M4: Security & QA Sign-Off** | `ZAY-37`, `ZAY-38` | AppSec audit (PIN timing/rate-limit, raw SQL, JSON import, XSS/CSP) & edge-case QA matrix (D1 vs VPS parity, matchmaking fairness, mobile UX) | Security Specialist, QA Engineer |

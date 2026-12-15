@@ -1,0 +1,17 @@
+services:
+  badminton-random-match:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: badminton-random-match
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      DB_PATH: "/app/data/badminton.db"
+      HOST_PIN: "${HOST_PIN:-}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+    volumes:
+      - ./data:/app/data

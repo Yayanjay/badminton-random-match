@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Badminton Random Match — Courtside UI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#F5F7FB;--card:#FFFFFF;--muted:#EAEFF7;--border:#DCE3EE;--court-line:#E6ECF5;--input:#C5D0E0;
+  --fg:#0F172A;--fg-muted:#475569;--primary:#2563EB;--primary-fg:#FFFFFF;
+  --primary-soft:#EFF6FF;--primary-border:#BFDBFE;--primary-ink:#1E40AF;
+  --success:#047857;--success-soft:#ECFDF5;--success-border:#A7F3D0;--success-fg:#065F46;
+  --warning-soft:#FFF7ED;--warning-border:#FED7AA;--warning-fg:#9A3412;
+  --danger-soft:#FEF2F2;--danger-border:#FECACA;--danger-fg:#991B1B;
+  --shuttle:#B8E635;
+}
+*{box-sizing:border-box}
+::selection{background:var(--primary-soft);color:var(--primary-ink)}
+body{margin:0;font:400 15px/22px "Plus Jakarta Sans",-apple-system,sans-serif;font-variant-numeric:tabular-nums;background:#E8EDF5;color:var(--fg);-webkit-font-smoothing:antialiased}
+svg.ico{width:18px;height:18px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round;flex:none}
+svg.ico-sm{width:14px;height:14px}
+.wrap{max-width:1320px;margin:0 auto;padding:32px 20px}
+h1.page{font-size:22px;line-height:28px;font-weight:700;letter-spacing:-0.025em;margin:0 0 4px}
+.sub{color:var(--fg-muted);font-size:14px;margin:0 0 28px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(375px,1fr));gap:32px 24px;justify-items:center}
+.col-wrap{width:375px}
+.cap{font-size:12px;font-weight:600;color:var(--fg-muted);margin:0 0 8px}
+
+/* Phone Frame (border-only elevation) */
+.phone{width:375px;height:760px;background:var(--bg);border:1px solid #CBD5E1;border-radius:28px;overflow:hidden;position:relative;display:flex;flex-direction:column}
+
+/* Top Bar — Read-Only Daylight Chalk vs Committed Court-Cobalt Host */
+.top{height:56px;display:flex;align-items:center;gap:10px;padding:0 16px;background:var(--card);border-bottom:1px solid var(--border);flex:none}
+.top.host{background:var(--primary);color:var(--primary-fg);border-bottom-color:var(--primary)}
+.top h2{margin:0;font-size:16px;font-weight:700;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:-0.015em}
+.seg{display:inline-flex;background:var(--muted);padding:3px;border-radius:8px;gap:2px}
+.top.host .seg{background:rgba(255,255,255,.14)}
+.seg span{min-width:34px;height:28px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;padding:0 8px;border-radius:6px;color:var(--fg-muted)}
+.top.host .seg span{color:rgba(250,249,245,.75)}
+.seg .on{background:var(--card);color:var(--fg)}
+.top.host .seg .on{background:var(--primary-fg);color:var(--primary)}
+.lock-btn{height:34px;padding:0 11px;border-radius:9999px;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;background:var(--card);color:var(--fg);border:1px solid var(--border);white-space:nowrap}
+.top.host .lock-btn{background:rgba(255,255,255,.14);color:var(--primary-fg);border-color:rgba(255,255,255,.24)}
+.dot-live{width:7px;height:7px;border-radius:50%;background:var(--shuttle)}
+
+/* Scroll Body */
+.body{flex:1;overflow:auto;padding:16px}
+.h1{font-size:21px;line-height:26px;font-weight:700;letter-spacing:-0.025em;margin:0 0 2px;text-wrap:balance}
+.meta{color:var(--fg-muted);font-size:13px;line-height:18px;margin:0 0 16px}
+.sec-head{font-size:13px;font-weight:600;color:var(--fg-muted);margin:20px 0 8px;display:flex;justify-content:space-between;align-items:center}
+
+/* Cards (border-only elevation) */
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;margin-bottom:12px;overflow:hidden}
+.ch{height:40px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid var(--court-line);font-size:13px;font-weight:600}
+.ch-sub{font-size:12px;font-weight:500;color:var(--fg-muted)}
+.ch-warn{font-size:12px;font-weight:600;color:var(--warning-fg)}
+
+/* Signature Move: Court-Line Match Card */
+.court{display:grid;grid-template-columns:1fr 54px 1fr;align-items:stretch;position:relative}
+.team{display:flex;flex-direction:column}
+.p-cell{min-height:44px;display:flex;align-items:center;justify-content:space-between;padding:8px 14px;font-size:15px;font-weight:600;border-top:1px solid var(--court-line)}
+.p-cell:first-child{border-top:0}
+.team.right .p-cell{text-align:right;flex-direction:row-reverse}
+.team.win .p-cell{color:var(--primary)}
+.net{display:flex;flex-direction:column;align-items:center;justify-content:center;border-left:1px solid var(--court-line);border-right:1px solid var(--court-line);background:var(--bg);font-size:11px;font-weight:700;color:var(--fg-muted)}
+.net.scored{background:var(--card);gap:2px}
+.net-score{font-size:15px;line-height:18px;font-weight:800;letter-spacing:-0.02em;color:var(--fg-muted)}
+.net-score.win{color:var(--primary)}
+.net-div{width:18px;height:1px;background:var(--border)}
+.p-sel{background:var(--primary-soft);color:var(--primary-ink);box-shadow:inset 0 0 0 1.5px var(--primary)}
+
+/* Bench */
+.bench{background:var(--muted);border-radius:12px;padding:12px 14px;margin-top:4px}
+.bench-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.chip{min-height:40px;display:inline-flex;align-items:center;padding:0 12px;border-radius:8px;background:var(--card);border:1px solid var(--border);font-size:14px;font-weight:500}
+
+/* Full-border Notice (zero one-sided bars) */
+.notice{display:flex;gap:10px;align-items:flex-start;background:var(--warning-soft);color:var(--warning-fg);border:1px solid var(--warning-border);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px;line-height:18px}
+
+/* Action Bar & Bottom Nav */
+.bar{display:flex;gap:8px;padding:12px 16px;background:var(--card);border-top:1px solid var(--border);flex:none}
+.btn{height:46px;border-radius:8px;display:flex;align-items:center;justify-content:center;gap:8px;font-size:14px;font-weight:600;background:var(--primary);color:var(--primary-fg);padding:0 16px;flex:1}
+.btn.s{background:var(--card);color:var(--fg);border:1px solid var(--input)}
+.nav{display:flex;background:var(--card);border-top:1px solid var(--border);flex:none;height:62px}
+.nav div{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:11px;font-weight:500;color:var(--fg-muted);border-top:2px solid transparent}
+.nav .on{color:var(--primary);font-weight:700;border-top-color:var(--primary)}
+
+/* Swap Prompt */
+.swap-banner{background:var(--primary-soft);color:var(--primary-ink);border:1px solid var(--primary-border);border-radius:10px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;font-size:13px;font-weight:500}
+.swap-banner span.cancel{font-weight:700}
+
+/* Bottom Sheet (shadow-only elevation, no border) */
+.scrim{position:absolute;inset:0;background:rgba(15,23,42,.42);display:flex;align-items:flex-end}
+.sheet{background:var(--card);width:100%;border-radius:20px 20px 0 0;padding:10px 18px 22px;box-shadow:0 -12px 32px rgba(15,23,42,.18)}
+.handle{width:36px;height:4px;background:var(--border);border-radius:4px;margin:0 auto 14px}
+
+/* PIN Dots + 3x4 Keypad */
+.pin-dots{display:flex;justify-content:center;gap:14px;margin:20px 0 22px}
+.pin-dots i{width:14px;height:14px;border-radius:50%;border:1.5px solid var(--input);display:block}
+.pin-dots i.on{background:var(--primary);border-color:var(--primary)}
+.numpad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.numpad div{height:52px;border-radius:10px;background:var(--muted);display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:600}
+.numpad div.fn{background:transparent;font-size:14px;color:var(--fg-muted)}
+.numpad div.go{background:var(--primary);color:var(--primary-fg)}
+
+/* Score Stepper Sheet */
+.score-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0 16px}
+.score-box{border:1px solid var(--border);border-radius:12px;padding:14px 12px;text-align:center;background:var(--bg)}
+.score-box.active{background:var(--card);border-color:var(--primary)}
+.score-num{font-size:44px;line-height:48px;font-weight:800;letter-spacing:-0.03em;margin:8px 0 12px}
+.score-box.active .score-num{color:var(--primary)}
+.step-row{display:flex;gap:8px;justify-content:center}
+.step{width:56px;height:52px;border:1px solid var(--input);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:500;background:var(--card)}
+.presets{display:flex;gap:8px;margin-bottom:16px}
+.presets span{flex:1;height:40px;border:1px solid var(--border);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;background:var(--card)}
+.presets span.on{background:var(--primary);color:var(--primary-fg);border-color:var(--primary)}
+
+/* Leaderboard Table */
+.seg-full{display:flex;background:var(--muted);padding:3px;border-radius:10px;margin-bottom:14px}
+.seg-full span{flex:1;height:38px;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;border-radius:7px;color:var(--fg-muted)}
+.seg-full .on{background:var(--card);color:var(--fg)}
+.lb{display:grid;grid-template-columns:28px 1fr 40px 40px 52px;align-items:center;min-height:52px;padding:0 14px;border-top:1px solid var(--court-line);font-size:14px}
+.lb.hd{min-height:36px;font-size:12px;font-weight:600;color:var(--fg-muted);border-top:0;background:var(--muted)}
+.lb span:nth-child(n+3){text-align:right}
+.lb .rk{font-weight:600;color:var(--fg-muted)}
+.lb.top1 .rk{color:var(--primary);font-weight:800}
+.pos{color:var(--success-fg);font-weight:600}.neg{color:var(--danger-fg);font-weight:600}
+
+/* Cost Splitter Rows */
+.row{min-height:52px;display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-top:1px solid var(--court-line);gap:10px}
+.row:first-child{border-top:0}
+.row-title{font-size:15px;font-weight:500}
+.row-sub{font-size:12px;color:var(--fg-muted)}
+.st-paid{display:inline-flex;align-items:center;gap:4px;font-size:13px;font-weight:600;color:var(--success-fg)}
+.st-unpaid{font-size:13px;font-weight:600;color:var(--danger-fg)}
+.tog{width:44px;height:26px;border-radius:9999px;background:var(--primary);position:relative;flex:none}
+.tog:after{content:"";position:absolute;right:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1 class="page">Badminton Random Match — Courtside UI</h1>
+<p class="sub">375px Operate-mode screens · Court Cobalt + Feather White + Shuttle Volt palette, Plus Jakarta Sans, Court-Line Match Cards</p>
+
+<div class="grid">
+
+<!-- 1. Public Read-Only Live View -->
+<div class="col-wrap"><p class="cap">1 · Live Courts (Public Read-Only)</p><div class="phone">
+<div class="top">
+  <h2>GOR Senayan</h2>
+  <div class="seg"><span class="on">ID</span><span>EN</span></div>
+  <span class="lock-btn"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Lihat saja</span>
+</div>
+<div class="body">
+  <div class="h1">Sesi Selasa Malam</div>
+  <p class="meta">Ganda · Campuran · 2 lapangan · Ronde 3</p>
+
+  <div class="notice">
+    <svg class="ico ico-sm" style="margin-top:2px" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+    <div>Lapangan 2 memakai pasangan bebas karena komposisi gender tidak mencukupi.</div>
+  </div>
+
+  <div class="card">
+    <div class="ch"><span>Lapangan 1</span><span class="ch-sub">Belum mulai</span></div>
+    <div class="court">
+      <div class="team"><div class="p-cell">Budi</div><div class="p-cell">Sari</div></div>
+      <div class="net">vs</div>
+      <div class="team right"><div class="p-cell">Andi</div><div class="p-cell">Rina</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="ch"><span>Lapangan 2</span><span class="ch-warn">Pasangan bebas</span></div>
+    <div class="court">
+      <div class="team win"><div class="p-cell">Dodi</div><div class="p-cell">Eko</div></div>
+      <div class="net scored"><span class="net-score win">21</span><span class="net-div"></span><span class="net-score">17</span></div>
+      <div class="team right"><div class="p-cell">Fajar</div><div class="p-cell">Gilang</div></div>
+    </div>
+  </div>
+
+  <div class="bench">
+    <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--fg-muted)"><span>Menunggu</span><span>2 pemain</span></div>
+    <div class="bench-row"><span class="chip">Hana</span><span class="chip">Joko</span></div>
+  </div>
+
+  <p class="meta" style="text-align:center;margin-top:16px">Diperbarui otomatis setiap 5 detik</p>
+</div>
+<div class="nav">
+  <div class="on"><svg class="ico" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>Live</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>Peringkat</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Pemain</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Riwayat</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>Lainnya</div>
+</div>
+</div></div>
+
+<!-- 2. Host Mode & 2-Tap Swap -->
+<div class="col-wrap"><p class="cap">2 · Live Courts (Host &amp; 2-Tap Swap)</p><div class="phone">
+<div class="top host">
+  <h2>GOR Senayan</h2>
+  <div class="seg"><span>ID</span><span class="on">EN</span></div>
+  <span class="lock-btn"><i class="dot-live"></i>Host</span>
+</div>
+<div class="body">
+  <div class="swap-banner">
+    <span>Swapping <b>Budi</b> — tap another player</span>
+    <span class="cancel">Cancel</span>
+  </div>
+
+  <div class="card">
+    <div class="ch"><span>Court 1</span><span class="ch-sub">Not started</span></div>
+    <div class="court">
+      <div class="team">
+        <div class="p-cell p-sel"><span>Budi</span><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></div>
+        <div class="p-cell">Sari</div>
+      </div>
+      <div class="net">vs</div>
+      <div class="team right">
+        <div class="p-cell">Andi</div>
+        <div class="p-cell">Rina</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="ch"><span>Court 2</span><span class="ch-sub">Not started</span></div>
+    <div class="court">
+      <div class="team"><div class="p-cell">Dodi</div><div class="p-cell">Eko</div></div>
+      <div class="net">vs</div>
+      <div class="team right"><div class="p-cell">Fajar</div><div class="p-cell">Gilang</div></div>
+    </div>
+  </div>
+
+  <div class="bench">
+    <div style="display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--fg-muted)"><span>Waiting</span><span>2 players</span></div>
+    <div class="bench-row"><span class="chip">Hana</span><span class="chip">Joko</span></div>
+  </div>
+</div>
+<div class="bar">
+  <div class="btn s"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22"/><path d="m18 2 4 4-4 4"/><path d="M2 6h1.9c1.5 0 2.9.9 3.6 2.2"/><path d="M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8"/><path d="m18 14 4 4-4 4"/></svg>Reshuffle</div>
+  <div class="btn"><svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></svg>Start round</div>
+</div>
+<div class="nav">
+  <div class="on"><svg class="ico" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>Live</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>Ranking</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Players</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>History</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>More</div>
+</div>
+</div></div>
+
+<!-- 3. Host PIN Unlock Sheet -->
+<div class="col-wrap"><p class="cap">3 · Host PIN Unlock (Bottom Sheet)</p><div class="phone">
+<div class="top">
+  <h2>GOR Senayan</h2>
+  <div class="seg"><span class="on">ID</span><span>EN</span></div>
+  <span class="lock-btn"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Lihat saja</span>
+</div>
+<div class="body" style="opacity:.45">
+  <div class="h1">Sesi Selasa Malam</div>
+  <p class="meta">Ganda · Campuran · 2 lapangan · Ronde 3</p>
+  <div class="card"><div class="ch"><span>Lapangan 1</span></div><div class="court"><div class="team"><div class="p-cell">Budi</div><div class="p-cell">Sari</div></div><div class="net">vs</div><div class="team right"><div class="p-cell">Andi</div><div class="p-cell">Rina</div></div></div></div>
+</div>
+<div class="scrim"><div class="sheet"><div class="handle"></div>
+  <div style="text-align:center">
+    <h3 style="margin:0 0 4px;font-size:18px;font-weight:700">Masuk mode host</h3>
+    <p class="meta" style="margin:0">Masukkan PIN host untuk mengatur sesi.</p>
+  </div>
+  <div class="pin-dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></div>
+  <div class="numpad">
+    <div>1</div><div>2</div><div>3</div>
+    <div>4</div><div>5</div><div>6</div>
+    <div>7</div><div>8</div><div>9</div>
+    <div class="fn">Batal</div><div>0</div><div class="fn go"><svg class="ico" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></div>
+  </div>
+</div></div>
+</div></div>
+
+<!-- 4. Fast Score Entry -->
+<div class="col-wrap"><p class="cap">4 · Fast Score Entry (Sheet)</p><div class="phone">
+<div class="top host">
+  <h2>GOR Senayan</h2>
+  <div class="seg"><span>ID</span><span class="on">EN</span></div>
+  <span class="lock-btn"><i class="dot-live"></i>Host</span>
+</div>
+<div class="body" style="opacity:.45">
+  <div class="h1">Tuesday Night</div>
+  <p class="meta">Doubles · Mixed · 2 courts · Round 3</p>
+</div>
+<div class="scrim"><div class="sheet"><div class="handle"></div>
+  <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:4px">
+    <h3 style="margin:0;font-size:18px;font-weight:700">Court 1 · Round 3</h3>
+    <span class="meta" style="margin:0">Target 21</span>
+  </div>
+
+  <div class="score-grid">
+    <div class="score-box active">
+      <div style="font-size:12px;font-weight:600;color:var(--fg-muted)">Budi &amp; Sari</div>
+      <div class="score-num">21</div>
+      <div class="step-row"><div class="step">−</div><div class="step">+</div></div>
+    </div>
+    <div class="score-box">
+      <div style="font-size:12px;font-weight:600;color:var(--fg-muted)">Andi &amp; Rina</div>
+      <div class="score-num">17</div>
+      <div class="step-row"><div class="step">−</div><div class="step">+</div></div>
+    </div>
+  </div>
+
+  <div class="presets">
+    <span>11</span><span>15</span><span>19</span><span class="on">21</span><span>30</span>
+  </div>
+
+  <div class="bar" style="padding:0;border:0">
+    <div class="btn s">Cancel</div>
+    <div class="btn">Save score</div>
+  </div>
+</div></div>
+</div></div>
+
+<!-- 5. Leaderboard -->
+<div class="col-wrap"><p class="cap">5 · Leaderboard (Tabular Hierarchy)</p><div class="phone">
+<div class="top">
+  <h2>Peringkat</h2>
+  <div class="seg"><span class="on">ID</span><span>EN</span></div>
+  <span class="lock-btn"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>Lihat saja</span>
+</div>
+<div class="body">
+  <div class="seg-full"><span class="on">Sesi ini</span><span>Sepanjang masa</span></div>
+
+  <div class="card">
+    <div class="lb hd"><span>#</span><span>Pemain</span><span>M</span><span>K</span><span>+/-</span></div>
+    <div class="lb top1"><span class="rk">1</span><span style="font-weight:700">Budi</span><span>3</span><span>0</span><span class="pos">+18</span></div>
+    <div class="lb"><span class="rk">2</span><span style="font-weight:500">Sari</span><span>2</span><span>1</span><span class="pos">+9</span></div>
+    <div class="lb"><span class="rk">3</span><span style="font-weight:500">Dodi</span><span>2</span><span>1</span><span class="pos">+5</span></div>
+    <div class="lb"><span class="rk">4</span><span style="font-weight:500">Andi</span><span>1</span><span>2</span><span class="neg">−4</span></div>
+    <div class="lb"><span class="rk">5</span><span style="font-weight:500">Rina</span><span>1</span><span>2</span><span class="neg">−11</span></div>
+    <div class="lb"><span class="rk">6</span><span style="font-weight:500">Eko</span><span>0</span><span>3</span><span class="neg">−17</span></div>
+  </div>
+
+  <p class="meta" style="text-align:center">Ketuk nama untuk melihat detail poin</p>
+</div>
+<div class="nav">
+  <div><svg class="ico" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>Live</div>
+  <div class="on"><svg class="ico" viewBox="0 0 24 24"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>Peringkat</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>Pemain</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>Riwayat</div>
+  <div><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>Lainnya</div>
+</div>
+</div></div>
+
+<!-- 6. Cost Splitter -->
+<div class="col-wrap"><p class="cap">6 · Cost Splitter (Drill-Down)</p><div class="phone">
+<div class="top host">
+  <svg class="ico" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>
+  <h2>Patungan biaya</h2>
+  <span class="lock-btn"><i class="dot-live"></i>Host</span>
+</div>
+<div class="body">
+  <div style="padding:4px 2px 6px">
+    <div style="font-size:32px;line-height:38px;font-weight:800;letter-spacing:-0.03em;margin:0 0 4px">Rp 330.000</div>
+    <div class="meta" style="margin:0">Total biaya · 11 membayar · <b>Rp 30.000</b>/orang</div>
+  </div>
+
+  <div class="sec-head"><span>Rincian</span><span>Rp 120.000 terkumpul</span></div>
+  <div class="card">
+    <div class="row"><span class="row-title">Sewa lapangan</span><b>Rp 150.000</b></div>
+    <div class="row"><div><div class="row-title">Kok</div><div class="row-sub">6 biji × Rp 20.000</div></div><b>Rp 120.000</b></div>
+    <div class="row"><span class="row-title">Air mineral</span><b>Rp 60.000</b></div>
+  </div>
+
+  <div class="sec-head"><span>Pembayaran</span><span>11 pemain</span></div>
+  <div class="card">
+    <div class="row">
+      <div><div class="row-title">Budi</div><div class="row-sub">Rp 30.000</div></div>
+      <span class="st-paid"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg>Lunas</span>
+    </div>
+    <div class="row">
+      <div><div class="row-title">Andi</div><div class="row-sub">Rp 30.000</div></div>
+      <span class="st-unpaid">Belum bayar</span>
+    </div>
+    <div class="row">
+      <div><div class="row-title">Pak Joko</div><div class="row-sub">Bebas biaya</div></div>
+      <div class="tog"></div>
+    </div>
+  </div>
+</div>
+<div class="bar">
+  <div class="btn"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Salin ringkasan</div>
+</div>
+</div></div>
+
+</div></div></body></html>

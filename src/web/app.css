@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Badminton Random Match — shadcn-svelte Theme (Impeccable Operate Mode)
+   World: Daylight Tournament Court — Court Cobalt, Feather White & Shuttle Volt */
+
+@layer base {
+  :root {
+    /* 60% Neutral Surfaces — Feather White & Crisp Court-Line Hairlines */
+    --background: 220 43% 97%;         /* #F5F7FB airy daylight court canvas */
+    --foreground: 222 47% 11%;         /* #0F172A sporty deep navy ink */
+    --card: 0 0% 100%;                 /* #FFFFFF pure court card surface */
+    --card-foreground: 222 47% 11%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 47% 11%;
+    --muted: 218 41% 95%;              /* #EAEFF7 recessed well (tracks, bench, table head) */
+    --muted-foreground: 215 19% 35%;   /* #475569 glare-safe secondary ink (7.58:1 on white) */
+
+    /* 30% Hairline Borders & Secondary Controls */
+    --border: 216 33% 90%;             /* #DCE3EE crisp 1px court-line border */
+    --input: 215 29% 82%;              /* #C5D0E0 glare-safe input border */
+    --secondary: 218 41% 95%;
+    --secondary-foreground: 222 47% 11%;
+    --accent: 214 100% 97%;            /* #EFF6FF soft cobalt hover/selection */
+    --accent-foreground: 224 76% 40%;  /* #1E40AF */
+
+    /* 10% Playful Tournament Accents — Court Cobalt & Shuttle Volt */
+    --primary: 221 83% 53%;            /* #2563EB Court Cobalt: primary CTA, Host header, active nav */
+    --primary-foreground: 0 0% 100%;   /* #FFFFFF (5.17:1 on Court Cobalt) */
+    --primary-soft: 214 100% 97%;      /* #EFF6FF soft cobalt tint (swap selection) */
+    --primary-border: 213 97% 87%;     /* #BFDBFE */
+    --primary-ink: 224 76% 40%;        /* #1E40AF (8.01:1 on primary-soft) */
+    --ring: 221 83% 53%;
+    --destructive: 0 72% 51%;          /* #DC2626 crisp coral red */
+    --destructive-foreground: 0 0% 100%;
+    --radius: 0.5rem;                  /* 8px base -> 6px buttons/inputs, 12px cards */
+
+    /* Semantic Tints (full 1px border + soft tint, never one-sided bars) */
+    --success: 161 94% 24%;            /* #047857 mint emerald */
+    --success-soft: 152 81% 96%;       /* #ECFDF5 */
+    --success-border: 156 72% 80%;     /* #A7F3D0 */
+    --success-foreground: 163 88% 20%; /* #065F46 (7.29:1 on success-soft) */
+
+    --warning: 32 95% 44%;             /* #D97706 warm tangerine */
+    --warning-soft: 33 100% 96%;       /* #FFF7ED */
+    --warning-border: 27 96% 83%;      /* #FED7AA */
+    --warning-foreground: 15 79% 34%;  /* #9A3412 (6.88:1 on warning-soft) */
+
+    --danger-soft: 0 86% 97%;          /* #FEF2F2 */
+    --danger-border: 0 96% 89%;        /* #FECACA */
+    --danger-foreground: 0 70% 35%;    /* #991B1B (7.60:1 on danger-soft) */
+
+    --shuttle-volt: 76 78% 55%;        /* #B8E635 live host shuttlecock indicator dot */
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  body {
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
+    font-family:
+      'Plus Jakarta Sans Variable',
+      'Plus Jakarta Sans',
+      -apple-system,
+      BlinkMacSystemFont,
+      'Segoe UI',
+      sans-serif;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background-color: hsl(var(--primary-soft));
+    color: hsl(var(--primary-ink));
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--primary));
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .touch-target {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
