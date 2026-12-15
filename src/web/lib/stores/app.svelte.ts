@@ -7,6 +7,7 @@ export type TopTab = 'live' | 'ranking' | 'players' | 'history' | 'more';
 export type Route =
   | { name: 'live' }
   | { name: 'ranking' }
+  | { name: 'club-leaderboard'; clubId: string }
   | { name: 'players'; subtab?: 'roster' | 'setup' }
   | { name: 'history' }
   | { name: 'history-detail'; sessionId: string }
@@ -25,6 +26,17 @@ function parsePathname(pathname: string): Route {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/' || clean === '/live') return { name: 'live' };
   if (clean === '/ranking') return { name: 'ranking' };
+  if (clean.startsWith('/leaderboard/')) {
+    const raw = clean.slice('/leaderboard/'.length);
+    if (raw && !raw.includes('/')) {
+      try {
+        const clubId = decodeURIComponent(raw);
+        if (clubId) return { name: 'club-leaderboard', clubId };
+      } catch {
+        return { name: 'club-leaderboard', clubId: raw };
+      }
+    }
+  }
   if (clean === '/players') return { name: 'players', subtab: 'roster' };
   if (clean === '/players/new') return { name: 'players', subtab: 'setup' };
   if (clean === '/history') return { name: 'history' };
@@ -208,7 +220,11 @@ class AppStore {
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      if (this.route.name === 'live' || this.route.name === 'ranking') {
+      if (
+        this.route.name === 'live' ||
+        this.route.name === 'ranking' ||
+        this.route.name === 'club-leaderboard'
+      ) {
         void this.refreshActiveSession(false);
       }
     }, 5000);

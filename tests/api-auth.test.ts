@@ -798,5 +798,64 @@ describe('Auth, Security, Cost Splitter, Backup & Full REST API Integration', ()
         allClubPlayers.players.find((p: { id: string }) => p.id === players[0].id)?.isArchived,
       ).toBe(true);
     });
+
+    it('renames a club and updates defaultCurrency via PATCH /api/clubs/:clubId with auth & validation', async () => {
+      const { app, db } = await setupTestApp();
+      openDbs.push(db);
+      const { cookie } = await unlockAndGetCookie(app);
+      const authHeaders = { 'content-type': 'application/json', cookie };
+
+      const createRes = await app.request('/api/clubs', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'PB Lama', defaultCurrency: 'IDR' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { club } = await createRes.json();
+
+      // Unauthenticated PATCH -> 401
+      const unauthPatch = await app.request(`/api/clubs/${club.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Blocked Rename' }),
+      });
+      expect(unauthPatch.status).toBe(401);
+
+      // Empty/whitespace name -> 400 VALIDATION_ERROR
+      const badName = await app.request(`/api/clubs/${club.id}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ name: '   ' }),
+      });
+      expect(badName.status).toBe(400);
+      expect((await badName.json()).error.code).toBe('VALIDATION_ERROR');
+
+      // Valid rename & currency update -> 200 and persisted
+      const renameRes = await app.request(`/api/clubs/${club.id}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'PB Senayan Baru', defaultCurrency: 'SGD' }),
+      });
+      expect(renameRes.status).toBe(200);
+      const { club: updated } = await renameRes.json();
+      expect(updated.id).toBe(club.id);
+      expect(updated.name).toBe('PB Senayan Baru');
+      expect(updated.defaultCurrency).toBe('SGD');
+
+      const listRes = await app.request('/api/clubs');
+      const { clubs } = await listRes.json();
+      expect(clubs).toHaveLength(1);
+      expect(clubs[0].name).toBe('PB Senayan Baru');
+      expect(clubs[0].defaultCurrency).toBe('SGD');
+
+      // Unknown club -> 404 NOT_FOUND
+      const missingRes = await app.request('/api/clubs/does-not-exist', {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'Ghost' }),
+      });
+      expect(missingRes.status).toBe(404);
+      expect((await missingRes.json()).error.code).toBe('NOT_FOUND');
+    });
   });
 });

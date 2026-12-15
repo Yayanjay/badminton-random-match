@@ -8,6 +8,7 @@
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
+  import Select from '$lib/components/ui/Select.svelte';
 
   const PAGE_SIZE = 20;
 
@@ -17,6 +18,18 @@
   let total = $state(0);
   let loading = $state(true);
   let loadingMore = $state(false);
+
+  const clubFilterOptions = $derived([
+    { value: '', label: t('hist.all_clubs') },
+    ...clubs.map((c) => ({
+      value: c.id,
+      label: c.name,
+      meta:
+        typeof c.activePlayerCount === 'number'
+          ? t('hist.players_count', { n: c.activePlayerCount })
+          : undefined,
+    })),
+  ]);
 
   $effect(() => {
     void loadInitial();
@@ -70,17 +83,14 @@
 
 <div class="space-y-4">
   <div class="flex items-center gap-2">
-    <select
-      aria-label={t('roster.club')}
+    <Select
+      size="sm"
+      ariaLabel={t('roster.club')}
       bind:value={clubFilter}
+      options={clubFilterOptions}
       onchange={() => void loadInitial()}
-      class="h-11 flex-1 rounded-sm border border-input bg-card px-3 text-sm font-medium text-foreground"
-    >
-      <option value="">{t('hist.all_clubs')}</option>
-      {#each clubs as c (c.id)}
-        <option value={c.id}>{c.name}</option>
-      {/each}
-    </select>
+      class="min-w-0 flex-1"
+    />
     {#if clubFilter}
       <button
         type="button"

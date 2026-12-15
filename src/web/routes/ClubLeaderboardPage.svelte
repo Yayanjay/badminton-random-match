@@ -1,0 +1,407 @@
+<script lang="ts">
+  import { api } from '$lib/api/client';
+  import { i18n, t } from '$lib/i18n/index.svelte';
+  import { app } from '$lib/stores/app.svelte';
+  import { cn } from '$lib/utils';
+  import type { AllTimeLeaderboardEntry, ClubDto, SessionFormat } from '$shared/types';
+  import Card from '$lib/components/ui/Card.svelte';
+  import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
+
+  interface Props {
+    clubId: string;
+  }
+
+  let { clubId }: Props = $props();
+
+  let tab = $state<'alltime' | 'session'>('alltime');
+  let formatFilter = $state<'all' | SessionFormat>('all');
+  let expandedId = $state<string | null>(null);
+
+  let club = $state<ClubDto | null>(null);
+  let loadingClub = $state(true);
+  let allTimeRows = $state<AllTimeLeaderboardEntry[]>([]);
+  let loadingAllTime = $state(true);
+
+  let clubLoadSeq = 0;
+  let statsLoadSeq = 0;
+
+  // Strict club isolation: never expose another club's active session
+  const clubSession = $derived(
+    app.activeSnapshot?.session.clubId === clubId ? app.activeSnapshot : null,
+  );
+  const hasActiveClubSession = $derived(clubSession !== null);
+  const isAmericano = $derived(clubSession?.session.scheduleMode === 'americano');
+
+  const headerTitle = $derived.by(() => {
+    if (club) return club.name;
+    if (!loadingClub) return t('lb.club_not_found_title');
+    return t('nav.ranking');
+  });
+
+  async function loadClubMetadata(targetClubId: string) {
+    const seq = ++clubLoadSeq;
+    loadingClub = true;
+    club = null;
+    try {
+      const res = await api.listClubs();
+      if (seq !== clubLoadSeq) return;
+      club = res.clubs.find((c) => c.id === targetClubId) ?? null;
+    } catch (err) {
+      if (seq !== clubLoadSeq) return;
+      app.handleError(err);
+    } finally {
+      if (seq === clubLoadSeq) {
+        loadingClub = false;
+      }
+    }
+  }
+
+  async function loadAllTime(
+    targetClubId: string,
+    targetFormat: 'all' | SessionFormat,
+    silent = false,
+  ) {
+    const seq = ++statsLoadSeq;
+    if (!silent) {
+      loadingAllTime = true;
+    }
+    try {
+      const res = await api.getAllTimeLeaderboard({
+        clubId: targetClubId,
+        format: targetFormat,
+      });
+      if (seq !== statsLoadSeq) return;
+      allTimeRows = res.leaderboard;
+    } catch (err) {
+      if (seq !== statsLoadSeq) return;
+      if (!silent) {
+        app.handleError(err);
+      }
+    } finally {
+      if (seq === statsLoadSeq) {
+        loadingAllTime = false;
+      }
+    }
+  }
+
+  // Load club metadata whenever clubId changes
+  $effect(() => {
+    const currentClubId = clubId;
+    expandedId = null;
+    void loadClubMetadata(currentClubId);
+  });
+
+  // Load All-Time leaderboard when clubId or formatFilter changes
+  $effect(() => {
+    const currentClubId = clubId;
+    const currentFormat = formatFilter;
+    void loadAllTime(currentClubId, currentFormat, false);
+  });
+
+  // Auto-refresh All-Time leaderboard every 15s while visible + on visibilitychange
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    if (tab !== 'alltime' || (!loadingClub && !club)) return;
+
+    const currentClubId = clubId;
+    const currentFormat = formatFilter;
+
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadAllTime(currentClubId, currentFormat, true);
+      }
+    }, 15_000);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void loadAllTime(currentClubId, currentFormat, true);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  });
+
+  function formatDiff(diff: number): string {
+    if (diff > 0) return `+${diff}`;
+    if (diff < 0) return `−${Math.abs(diff)}`;
+    return '0';
+  }
+</script>
+
+<!-- Minimal standalone 1-screen header: Club name (+ live pill) & ID/EN toggle only -->
+<header class="sticky top-0 z-30 h-14 border-b border-border bg-card text-foreground">
+  <div class="mx-auto flex h-full max-w-2xl items-center justify-between gap-2 px-4 sm:px-5">
+    <div class="flex min-w-0 items-center gap-2">
+      <h1 class="truncate text-lg font-semibold leading-6 tracking-tight">{headerTitle}</h1>
+      {#if hasActiveClubSession}
+        <span
+          class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-success-border bg-success-soft px-2.5 py-0.5 text-xs font-semibold text-success-foreground"
+        >
+          <span class="h-2 w-2 rounded-full bg-success" aria-hidden="true"></span>
+          <span>{t('nav.live')}</span>
+        </span>
+      {/if}
+    </div>
+
+    <div
+      role="group"
+      aria-label={t('lang.toggle')}
+      class="inline-flex h-11 shrink-0 items-center rounded-sm bg-muted p-1"
+    >
+      <button
+        type="button"
+        aria-pressed={i18n.locale === 'id'}
+        class={cn(
+          'h-9 min-w-[38px] rounded-[4px] px-2 text-xs font-semibold transition-colors',
+          i18n.locale === 'id'
+            ? 'bg-card text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground',
+        )}
+        onclick={() => i18n.setLocale('id')}
+      >
+        ID
+      </button>
+      <button
+        type="button"
+        aria-pressed={i18n.locale === 'en'}
+        class={cn(
+          'h-9 min-w-[38px] rounded-[4px] px-2 text-xs font-semibold transition-colors',
+          i18n.locale === 'en'
+            ? 'bg-card text-foreground shadow-sm'
+            : 'text-muted-foreground hover:text-foreground',
+        )}
+        onclick={() => i18n.setLocale('en')}
+      >
+        EN
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="mx-auto w-full max-w-2xl flex-1 px-4 pt-4 pb-8 sm:px-5">
+  {#if loadingClub}
+    <div class="space-y-3">
+      <div class="h-11 animate-pulse rounded-md bg-muted"></div>
+      <div class="h-44 animate-pulse rounded-lg bg-muted"></div>
+    </div>
+  {:else if !club}
+    <Card class="p-6 text-center">
+      <p class="text-base font-semibold text-foreground">{t('lb.club_not_found_title')}</p>
+      <p class="mt-1 text-sm text-muted-foreground">{t('lb.club_not_found_desc')}</p>
+    </Card>
+  {:else}
+    <div class="space-y-4">
+      <SegmentedControl
+        value={tab}
+        options={[
+          { value: 'alltime', label: t('lb.all_time') },
+          { value: 'session', label: t('lb.this_session') },
+        ]}
+        onchange={(v) => (tab = v as 'alltime' | 'session')}
+      />
+
+      {#if tab === 'alltime'}
+        <div class="space-y-3">
+          <SegmentedControl
+            value={formatFilter}
+            options={[
+              { value: 'all', label: t('hist.all') },
+              { value: 'doubles', label: t('format.doubles') },
+              { value: 'singles', label: t('format.singles') },
+            ]}
+            onchange={(v) => {
+              formatFilter = v as 'all' | SessionFormat;
+            }}
+          />
+
+          {#if loadingAllTime}
+            <div class="h-44 animate-pulse rounded-lg bg-muted"></div>
+          {:else if allTimeRows.length === 0}
+            <Card class="p-6 text-center">
+              <p class="text-sm text-muted-foreground">{t('lb.empty')}</p>
+            </Card>
+          {:else}
+            <Card class="overflow-hidden">
+              <table class="w-full border-collapse text-sm">
+                <thead>
+                  <tr class="border-b border-border bg-muted text-xs font-semibold text-muted-foreground">
+                    <th class="w-10 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
+                    <th class="py-2.5 text-left">{t('lb.player')}</th>
+                    <th class="hidden w-12 py-2.5 text-right min-[380px]:table-cell">
+                      {t('lb.sessions')}
+                    </th>
+                    <th class="w-11 py-2.5 text-right">{t('lb.wins')}</th>
+                    <th class="w-11 py-2.5 text-right">{t('lb.losses')}</th>
+                    <th class="w-14 py-2.5 pr-3 text-right">{t('lb.diff')}</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-border">
+                  {#each allTimeRows as row, idx (row.playerId)}
+                    <tr class="min-h-[52px]">
+                      <td
+                        class={cn(
+                          'py-3.5 pl-3 font-bold tabular-nums',
+                          idx === 0 ? 'text-primary' : 'text-muted-foreground',
+                        )}
+                      >
+                        {idx + 1}
+                      </td>
+                      <td class="py-3.5 pr-2 font-semibold text-foreground">
+                        <div class="truncate">{row.name}</div>
+                        <div class="text-xs font-normal text-muted-foreground">
+                          {row.winPct}% · {row.games} {t('lb.played')}
+                        </div>
+                      </td>
+                      <td
+                        class="hidden py-3.5 text-right text-muted-foreground tabular-nums min-[380px]:table-cell"
+                      >
+                        {row.sessions}
+                      </td>
+                      <td class="py-3.5 text-right font-semibold text-foreground tabular-nums">
+                        {row.wins}
+                      </td>
+                      <td class="py-3.5 text-right text-muted-foreground tabular-nums">
+                        {row.losses}
+                      </td>
+                      <td
+                        class={cn(
+                          'py-3.5 pr-3 text-right font-semibold tabular-nums',
+                          row.pointDiff > 0
+                            ? 'text-success'
+                            : row.pointDiff < 0
+                              ? 'text-destructive'
+                              : 'text-muted-foreground',
+                        )}
+                      >
+                        {formatDiff(row.pointDiff)}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </Card>
+          {/if}
+
+          <div class="space-y-1 text-xs text-muted-foreground">
+            <p>{t('lb.alltime_note')}</p>
+            <p>{t('lb.alltime_linked')}</p>
+          </div>
+        </div>
+      {:else}
+        <!-- THIS SESSION (LIVE) — strictly isolated to this clubId -->
+        {#if !clubSession}
+          <Card class="p-6 text-center">
+            <p class="text-sm text-muted-foreground">{t('lb.no_club_session')}</p>
+          </Card>
+        {:else if clubSession.leaderboard.length === 0 || clubSession.leaderboard.every((r) => r.gamesPlayed === 0)}
+          <Card class="p-6 text-center">
+            <p class="text-sm text-muted-foreground">{t('lb.empty')}</p>
+          </Card>
+        {:else}
+          {#if isAmericano}
+            <p class="text-xs font-medium text-muted-foreground">{t('lb.americano_note')}</p>
+          {/if}
+
+          <Card class="overflow-hidden">
+            <table class="w-full border-collapse text-sm">
+              <thead>
+                <tr class="border-b border-border bg-muted text-xs font-semibold text-muted-foreground">
+                  <th class="w-10 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
+                  <th class="py-2.5 text-left">{t('lb.player')}</th>
+                  {#if isAmericano}
+                    <th class="w-14 py-2.5 text-right">{t('lb.points')}</th>
+                    <th class="w-14 py-2.5 text-right">{t('lb.diff')}</th>
+                    <th class="w-12 py-2.5 pr-3 text-right">{t('lb.wins')}</th>
+                  {:else}
+                    <th class="w-11 py-2.5 text-right">{t('lb.wins')}</th>
+                    <th class="w-11 py-2.5 text-right">{t('lb.losses')}</th>
+                    <th class="hidden w-12 py-2.5 text-right min-[380px]:table-cell">
+                      {t('lb.played')}
+                    </th>
+                    <th class="w-14 py-2.5 pr-3 text-right">{t('lb.diff')}</th>
+                  {/if}
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-border">
+                {#each clubSession.leaderboard as row, idx (row.sessionPlayerId)}
+                  <tr
+                    class="min-h-[52px] cursor-pointer hover:bg-muted/40"
+                    onclick={() =>
+                      (expandedId =
+                        expandedId === row.sessionPlayerId ? null : row.sessionPlayerId)}
+                  >
+                    <td
+                      class={cn(
+                        'py-3.5 pl-3 font-bold tabular-nums',
+                        idx === 0 ? 'text-primary' : 'text-muted-foreground',
+                      )}
+                    >
+                      {idx + 1}
+                    </td>
+                    <td class="py-3.5 pr-2 font-semibold text-foreground">
+                      <div class="truncate">{row.displayName}</div>
+                      {#if expandedId === row.sessionPlayerId}
+                        <div class="mt-0.5 text-xs font-normal text-muted-foreground">
+                          {t('lb.played')}: {row.gamesPlayed} · {row.pointsFor}–{row.pointsAgainst}
+                        </div>
+                      {/if}
+                    </td>
+                    {#if isAmericano}
+                      <td class="py-3.5 text-right font-bold text-primary tabular-nums">
+                        {row.americanoPoints}
+                      </td>
+                      <td
+                        class={cn(
+                          'py-3.5 text-right font-semibold tabular-nums',
+                          row.pointDiff > 0
+                            ? 'text-success'
+                            : row.pointDiff < 0
+                              ? 'text-destructive'
+                              : 'text-muted-foreground',
+                        )}
+                      >
+                        {formatDiff(row.pointDiff)}
+                      </td>
+                      <td class="py-3.5 pr-3 text-right text-muted-foreground tabular-nums">
+                        {row.wins}
+                      </td>
+                    {:else}
+                      <td class="py-3.5 text-right font-semibold text-foreground tabular-nums">
+                        {row.wins}
+                      </td>
+                      <td class="py-3.5 text-right text-muted-foreground tabular-nums">
+                        {row.losses}
+                      </td>
+                      <td
+                        class="hidden py-3.5 text-right text-muted-foreground tabular-nums min-[380px]:table-cell"
+                      >
+                        {row.gamesPlayed}
+                      </td>
+                      <td
+                        class={cn(
+                          'py-3.5 pr-3 text-right font-semibold tabular-nums',
+                          row.pointDiff > 0
+                            ? 'text-success'
+                            : row.pointDiff < 0
+                              ? 'text-destructive'
+                              : 'text-muted-foreground',
+                        )}
+                      >
+                        {formatDiff(row.pointDiff)}
+                      </td>
+                    {/if}
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </Card>
+        {/if}
+      {/if}
+    </div>
+  {/if}
+</main>

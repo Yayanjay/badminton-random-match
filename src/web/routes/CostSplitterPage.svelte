@@ -14,6 +14,7 @@
   import Card from '$lib/components/ui/Card.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
+  import Select from '$lib/components/ui/Select.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
   import Switch from '$lib/components/ui/Switch.svelte';
 
@@ -29,6 +30,13 @@
   let busy = $state(false);
 
   // Editable expense form fields (Host)
+  const currencyOptions = [
+    { value: 'IDR', label: 'IDR' },
+    { value: 'USD', label: 'USD' },
+    { value: 'SGD', label: 'SGD' },
+    { value: 'MYR', label: 'MYR' },
+    { value: 'EUR', label: 'EUR' },
+  ];
   let currency = $state('IDR');
   let courtFee = $state(0);
   let shuttlecockMode = $state<ShuttlecockMode>('unit');
@@ -241,17 +249,12 @@
               <label for="cost-currency" class="text-xs font-medium text-muted-foreground">
                 {t('cost.currency')}
               </label>
-              <select
+              <Select
                 id="cost-currency"
+                ariaLabel={t('cost.currency')}
                 bind:value={currency}
-                class="h-12 w-full rounded-sm border border-input bg-card px-3 text-base text-foreground"
-              >
-                <option value="IDR">IDR</option>
-                <option value="USD">USD</option>
-                <option value="SGD">SGD</option>
-                <option value="MYR">MYR</option>
-                <option value="EUR">EUR</option>
-              </select>
+                options={currencyOptions}
+              />
             </div>
             <div class="space-y-1">
               <label for="cost-court" class="text-xs font-medium text-muted-foreground">

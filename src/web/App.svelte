@@ -9,6 +9,7 @@
   import Toaster from '$lib/components/ui/Toaster.svelte';
   import AboutPage from './routes/AboutPage.svelte';
   import BackupPage from './routes/BackupPage.svelte';
+  import ClubLeaderboardPage from './routes/ClubLeaderboardPage.svelte';
   import CostSplitterPage from './routes/CostSplitterPage.svelte';
   import HistoryDetailPage from './routes/HistoryDetailPage.svelte';
   import HistoryPage from './routes/HistoryPage.svelte';
@@ -41,6 +42,8 @@
         return t('more.backup');
       case 'about':
         return t('more.about');
+      case 'club-leaderboard':
+        return t('nav.ranking');
     }
   });
 
@@ -60,44 +63,49 @@
 </script>
 
 <div class="flex min-h-dvh flex-col bg-background text-foreground">
-  <TopBar title={topTitle} showBack={!app.isTopLevelRoute} {backFallback} />
+  {#if app.route.name === 'club-leaderboard'}
+    <ClubLeaderboardPage clubId={app.route.clubId} />
+  {:else}
+    <TopBar title={topTitle} showBack={!app.isTopLevelRoute} {backFallback} />
 
-  <main
-    class="mx-auto w-full max-w-2xl flex-1 px-4 pt-4 sm:px-5"
-    class:pb-24={app.isTopLevelRoute}
-    class:pb-8={!app.isTopLevelRoute}
-  >
-    {#if app.route.name === 'live'}
-      <LivePage />
-    {:else if app.route.name === 'ranking'}
-      <RankingPage />
-    {:else if app.route.name === 'players'}
-      <PlayersPage initialSubtab={app.route.subtab ?? 'roster'} />
-    {:else if app.route.name === 'history'}
-      <HistoryPage />
-    {:else if app.route.name === 'history-detail'}
-      <HistoryDetailPage sessionId={app.route.sessionId} />
-    {:else if app.route.name === 'cost'}
-      <CostSplitterPage sessionId={app.route.sessionId} />
-    {:else if app.route.name === 'more'}
-      <MorePage />
-    {:else if app.route.name === 'backup'}
-      <BackupPage />
-    {:else if app.route.name === 'about'}
-      <AboutPage />
-    {/if}
-  </main>
+    <main
+      class="mx-auto w-full max-w-2xl flex-1 px-4 pt-4 sm:px-5"
+      class:pb-24={app.isTopLevelRoute}
+      class:pb-8={!app.isTopLevelRoute}
+    >
+      {#if app.route.name === 'live'}
+        <LivePage />
+      {:else if app.route.name === 'ranking'}
+        <RankingPage />
+      {:else if app.route.name === 'players'}
+        <PlayersPage initialSubtab={app.route.subtab ?? 'roster'} />
+      {:else if app.route.name === 'history'}
+        <HistoryPage />
+      {:else if app.route.name === 'history-detail'}
+        <HistoryDetailPage sessionId={app.route.sessionId} />
+      {:else if app.route.name === 'cost'}
+        <CostSplitterPage sessionId={app.route.sessionId} />
+      {:else if app.route.name === 'more'}
+        <MorePage />
+      {:else if app.route.name === 'backup'}
+        <BackupPage />
+      {:else if app.route.name === 'about'}
+        <AboutPage />
+      {/if}
+    </main>
 
-  <BottomNav />
-  <HostPinModal />
+    <BottomNav />
+    <HostPinModal />
+
+    <ConfirmDialog
+      open={app.lockConfirmOpen}
+      title={t('lock.lock_confirm')}
+      description={t('lock.lock_desc')}
+      confirmLabel={t('lock.lock_action')}
+      onConfirm={() => void app.lockHost()}
+      onCancel={() => (app.lockConfirmOpen = false)}
+    />
+  {/if}
+
   <Toaster />
-
-  <ConfirmDialog
-    open={app.lockConfirmOpen}
-    title={t('lock.lock_confirm')}
-    description={t('lock.lock_desc')}
-    confirmLabel={t('lock.lock_action')}
-    onConfirm={() => void app.lockHost()}
-    onCancel={() => (app.lockConfirmOpen = false)}
-  />
 </div>

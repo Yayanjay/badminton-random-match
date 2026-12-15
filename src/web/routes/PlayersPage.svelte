@@ -7,13 +7,14 @@
     Minus,
     Pencil,
     Plus,
+    Share2,
     Trash2,
     UserPlus,
   } from 'lucide-svelte';
   import { api } from '$lib/api/client';
   import { i18n, t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
-  import { cn, formatDate } from '$lib/utils';
+  import { cn, copyTextToClipboard, formatDate, getClubLeaderboardUrl } from '$lib/utils';
   import type {
     ClubDto,
     Gender,
@@ -30,6 +31,7 @@
   import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
   import Input from '$lib/components/ui/Input.svelte';
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
+  import Select from '$lib/components/ui/Select.svelte';
   import Sheet from '$lib/components/ui/Sheet.svelte';
   import Switch from '$lib/components/ui/Switch.svelte';
 
@@ -54,10 +56,11 @@
   let loadingRoster = $state(true);
   let busy = $state(false);
 
-  // Create Club sheet
+  // Create / Edit Club sheet
   let clubSheetOpen = $state(false);
-  let newClubName = $state('');
-  let newClubCurrency = $state('IDR');
+  let editingClub = $state<ClubDto | null>(null);
+  let clubFormName = $state('');
+  let clubFormCurrency = $state('IDR');
 
   // Add / Edit Player sheet
   let playerSheetOpen = $state(false);
@@ -93,6 +96,30 @@
   let sessionTitle = $state('');
 
   const selectedClub = $derived(clubs.find((c) => c.id === selectedClubId) ?? null);
+  const clubOptions = $derived(
+    clubs.map((c) => ({
+      value: c.id,
+      label: c.name,
+      meta:
+        typeof c.activePlayerCount === 'number'
+          ? t('hist.players_count', { n: c.activePlayerCount })
+          : undefined,
+    })),
+  );
+  const currencyOptions = [
+    { value: 'IDR', label: 'IDR' },
+    { value: 'USD', label: 'USD' },
+    { value: 'SGD', label: 'SGD' },
+    { value: 'MYR', label: 'MYR' },
+    { value: 'EUR', label: 'EUR' },
+  ];
+  const clubFormTrimmedName = $derived(clubFormName.trim());
+  const clubFormUnchanged = $derived(
+    editingClub !== null &&
+      clubFormTrimmedName === editingClub.name &&
+      clubFormCurrency === editingClub.defaultCurrency,
+  );
+  const clubFormSaveDisabled = $derived(busy || !clubFormTrimmedName || clubFormUnchanged);
 
   const filteredRoster = $derived(
     players.filter((p) => {
@@ -156,17 +183,59 @@
     }
   }
 
-  async function createClub() {
-    const trimmed = newClubName.trim();
-    if (!trimmed || busy) return;
+  function openCreateClub() {
+    editingClub = null;
+    clubFormName = '';
+    clubFormCurrency = 'IDR';
+    clubSheetOpen = true;
+  }
+
+  function openEditClub() {
+    if (!selectedClub) return;
+    editingClub = selectedClub;
+    clubFormName = selectedClub.name;
+    clubFormCurrency = selectedClub.defaultCurrency || 'IDR';
+    clubSheetOpen = true;
+  }
+
+  async function copySelectedClubLeaderboardLink() {
+    if (!selectedClub) return;
+    const ok = await copyTextToClipboard(getClubLeaderboardUrl(selectedClub.id));
+    if (ok) {
+      app.toast(t('lb.link_copied'), 'success');
+    } else {
+      app.toast(t('err.generic'), 'error');
+    }
+  }
+
+  function closeClubSheet() {
+    if (busy) return;
+    clubSheetOpen = false;
+    editingClub = null;
+  }
+
+  async function saveClubForm() {
+    const trimmed = clubFormName.trim();
+    if (!trimmed || busy || clubFormUnchanged) return;
     busy = true;
     try {
-      const res = await api.createClub({ name: trimmed, defaultCurrency: newClubCurrency });
-      clubs = [...clubs, res.club];
-      selectedClubId = res.club.id;
-      newClubName = '';
-      clubSheetOpen = false;
-      app.toast(t('common.saved'), 'success');
+      if (editingClub) {
+        const res = await api.updateClub(editingClub.id, {
+          name: trimmed,
+          defaultCurrency: clubFormCurrency,
+        });
+        clubs = clubs.map((c) => (c.id === res.club.id ? res.club : c));
+        clubSheetOpen = false;
+        editingClub = null;
+        app.toast(t('common.saved'), 'success');
+      } else {
+        const res = await api.createClub({ name: trimmed, defaultCurrency: clubFormCurrency });
+        clubs = [...clubs, res.club];
+        selectedClubId = res.club.id;
+        clubFormName = '';
+        clubSheetOpen = false;
+        app.toast(t('common.saved'), 'success');
+      }
     } catch (err) {
       app.handleError(err);
     } finally {
@@ -368,23 +437,45 @@
     <!-- Club selector bar -->
     <div class="flex items-center gap-2">
       {#if clubs.length > 0}
-        <select
-          aria-label={t('roster.club')}
+        <Select
+          ariaLabel={t('roster.club')}
           bind:value={selectedClubId}
-          class="h-12 flex-1 rounded-sm border border-input bg-card px-3 text-base font-medium text-foreground"
-        >
-          {#each clubs as club (club.id)}
-            <option value={club.id}>{club.name}</option>
-          {/each}
-        </select>
+          options={clubOptions}
+          class="min-w-0 flex-1"
+        />
       {:else}
-        <div class="flex h-12 flex-1 items-center rounded-sm border border-border bg-muted px-3 text-sm text-muted-foreground">
+        <div class="flex h-12 min-w-0 flex-1 items-center rounded-sm border border-border bg-muted px-3 text-sm text-muted-foreground">
           {t('roster.no_club')}
         </div>
       {/if}
 
+      {#if selectedClub}
+        <Button
+          variant="outline"
+          size="icon"
+          class="h-12 w-12 shrink-0"
+          aria-label={t('lb.copy_link')}
+          title={t('lb.copy_link')}
+          onclick={() => void copySelectedClubLeaderboardLink()}
+        >
+          <Share2 size={17} strokeWidth={1.75} />
+        </Button>
+      {/if}
+
       {#if app.isHost}
-        <Button variant="outline" size="sm" onclick={() => (clubSheetOpen = true)}>
+        {#if selectedClub}
+          <Button
+            variant="outline"
+            size="icon"
+            class="h-12 w-12 shrink-0"
+            aria-label={t('roster.edit_club')}
+            title={t('roster.edit_club')}
+            onclick={openEditClub}
+          >
+            <Pencil size={17} strokeWidth={1.75} />
+          </Button>
+        {/if}
+        <Button variant="outline" size="sm" class="h-12 shrink-0" onclick={openCreateClub}>
           <Plus size={16} />
           <span>{t('roster.new_club')}</span>
         </Button>
@@ -509,15 +600,11 @@
       {#if setupStep === 1}
         <div class="space-y-3">
           {#if clubs.length > 0}
-            <select
-              aria-label={t('roster.club')}
+            <Select
+              ariaLabel={t('roster.club')}
               bind:value={selectedClubId}
-              class="h-12 w-full rounded-sm border border-input bg-card px-3 text-base font-medium text-foreground"
-            >
-              {#each clubs as club (club.id)}
-                <option value={club.id}>{club.name}</option>
-              {/each}
-            </select>
+              options={clubOptions}
+            />
           {/if}
 
           <div class="flex items-center justify-between gap-2">
@@ -897,38 +984,37 @@
   {/if}
 </div>
 
-<!-- Create Club Sheet -->
-<Sheet open={clubSheetOpen} title={t('roster.new_club')} onClose={() => (clubSheetOpen = false)}>
+<!-- Create / Edit Club Sheet -->
+<Sheet
+  open={clubSheetOpen}
+  title={editingClub ? t('roster.edit_club') : t('roster.new_club')}
+  onClose={closeClubSheet}
+>
   <form
     class="space-y-4"
     onsubmit={(e) => {
       e.preventDefault();
-      void createClub();
+      void saveClubForm();
     }}
   >
     <div class="space-y-1.5">
-      <label for="new-club-name" class="text-sm font-medium text-foreground">
+      <label for="club-form-name" class="text-sm font-medium text-foreground">
         {t('roster.club_name')}
       </label>
-      <Input id="new-club-name" bind:value={newClubName} maxlength={80} required />
+      <Input id="club-form-name" bind:value={clubFormName} maxlength={80} required />
     </div>
     <div class="space-y-1.5">
-      <label for="new-club-currency" class="text-sm font-medium text-foreground">
+      <label for="club-form-currency" class="text-sm font-medium text-foreground">
         {t('cost.currency')}
       </label>
-      <select
-        id="new-club-currency"
-        bind:value={newClubCurrency}
-        class="h-12 w-full rounded-sm border border-input bg-card px-3 text-base text-foreground"
-      >
-        <option value="IDR">IDR</option>
-        <option value="USD">USD</option>
-        <option value="SGD">SGD</option>
-        <option value="MYR">MYR</option>
-        <option value="EUR">EUR</option>
-      </select>
+      <Select
+        id="club-form-currency"
+        ariaLabel={t('cost.currency')}
+        bind:value={clubFormCurrency}
+        options={currencyOptions}
+      />
     </div>
-    <Button type="submit" class="w-full" disabled={busy || !newClubName.trim()}>
+    <Button type="submit" class="w-full" disabled={clubFormSaveDisabled}>
       {t('common.save')}
     </Button>
   </form>

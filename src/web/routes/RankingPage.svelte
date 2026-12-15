@@ -1,11 +1,14 @@
 <script lang="ts">
+  import { Share2 } from 'lucide-svelte';
   import { api } from '$lib/api/client';
   import { t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
-  import { cn } from '$lib/utils';
+  import { cn, copyTextToClipboard, getClubLeaderboardUrl } from '$lib/utils';
   import type { AllTimeLeaderboardEntry, ClubDto, SessionFormat } from '$shared/types';
+  import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
+  import Select from '$lib/components/ui/Select.svelte';
 
   let tab = $state<'session' | 'alltime'>('session');
   let expandedId = $state<string | null>(null);
@@ -19,6 +22,17 @@
 
   const snapshot = $derived(app.activeSnapshot);
   const isAmericano = $derived(snapshot?.session.scheduleMode === 'americano');
+  const clubFilterOptions = $derived([
+    { value: '', label: t('hist.all_clubs') },
+    ...clubs.map((c) => ({
+      value: c.id,
+      label: c.name,
+      meta:
+        typeof c.activePlayerCount === 'number'
+          ? t('hist.players_count', { n: c.activePlayerCount })
+          : undefined,
+    })),
+  ]);
 
   $effect(() => {
     if (tab === 'alltime') {
@@ -49,6 +63,16 @@
     if (diff > 0) return `+${diff}`;
     if (diff < 0) return `−${Math.abs(diff)}`;
     return '0';
+  }
+
+  async function copyClubLeaderboardLink() {
+    if (!clubFilter) return;
+    const ok = await copyTextToClipboard(getClubLeaderboardUrl(clubFilter));
+    if (ok) {
+      app.toast(t('lb.link_copied'), 'success');
+    } else {
+      app.toast(t('err.generic'), 'error');
+    }
   }
 </script>
 
@@ -167,17 +191,27 @@
     <!-- ALL-TIME LEADERBOARD -->
     <div class="space-y-3">
       <div class="flex flex-wrap items-center gap-2">
-        <select
-          aria-label={t('roster.club')}
+        <Select
+          size="sm"
+          ariaLabel={t('roster.club')}
           bind:value={clubFilter}
+          options={clubFilterOptions}
           onchange={() => void loadClubsAndAllTime()}
-          class="h-11 min-w-[140px] flex-1 rounded-sm border border-input bg-card px-3 text-sm font-medium text-foreground"
-        >
-          <option value="">{t('hist.all_clubs')}</option>
-          {#each clubs as c (c.id)}
-            <option value={c.id}>{c.name}</option>
-          {/each}
-        </select>
+          class="min-w-0 flex-1"
+        />
+        {#if clubFilter !== ''}
+          <Button
+            variant="outline"
+            size="sm"
+            class="h-11 shrink-0"
+            aria-label={t('lb.copy_link')}
+            title={t('lb.copy_link')}
+            onclick={() => void copyClubLeaderboardLink()}
+          >
+            <Share2 size={16} strokeWidth={1.75} />
+            <span>{t('lb.share_link')}</span>
+          </Button>
+        {/if}
         {#if clubFilter || formatFilter !== 'all'}
           <button
             type="button"
