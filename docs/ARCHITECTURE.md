@@ -909,3 +909,238 @@ courtSlots?: CourtQueueSlotDto[];   // ordered 1..session.courtCount
 - **`BackupSessionRow` (`schemaVersion: 1`):** Export includes `per_court_queue: 0 | 1`.
 - **Backward-Compatible Import:** `validateBackupEnvelope` and `BackupRepository.importBackupAtomic` treat `s.per_court_queue` as optional (`0 | 1`, defaulting to `0` when omitted), so backups exported before `0002_per_court_queue.sql` restore cleanly with zero errors.
 
+---
+
+## 12. Per-Session Social Share Card (Strava-Style Player Recap)
+
+A **100% client-side** personal session recap generator inspired by Strava's shareable workout cards and transparent photo overlays. Open to **all users (Read-Only players and Host, zero PIN required)** from both active session rankings (`RankingPage.svelte`, "This Session" tab) and archived session details (`HistoryDetailPage.svelte`).
+
+### 12.1 Zero Backend & Zero DB Migration Verification
+Both entry screens already hold the complete `SessionSnapshotDto` in client memory (`app.activeSnapshot` on `RankingPage.svelte`, `snapshot` from `GET /api/sessions/:id` on `HistoryDetailPage.svelte`). No new API endpoint, backend change, or SQL migration is required:
+
+| Recap Metric / Field | Existing Source in `SessionSnapshotDto` |
+| :--- | :--- |
+| Player identity & rank | `players[]` (`id`, `displayName`) + `leaderboard[]` (pre-sorted standings) |
+| Session context & duration | `session.title`, `session.startedAt`, `session.endedAt`, `session.format`, `session.scheduleMode`, `session.perCourtQueue`, `session.courtCount` |
+| Per-match outcomes, streaks, margins | `rounds[]` (sorted by `roundNumber ASC`) -> `matches[]` (`status === 'completed'`, `teamA`, `teamB`, `teamAScore`, `teamBScore`, `courtNumber`) |
+| Best partner (Doubles) | Co-occurrence in `match.teamA` / `match.teamB` across completed matches + `players[]` name lookup |
+
+### 12.2 Module Boundaries & File Layout
+```text
+src/
+├── shared/
+│   └── recap/
+│       ├── types.ts                 # Pure TS DTOs for recap data, formats, themes & options
+│       └── compute.ts               # Pure deterministic computePlayerSessionRecap() & filename sanitizer
+└── web/
+    └── lib/
+        ├── recap/
+        │   ├── themes.ts            # 4 editorial styles (Noir Volt, Blaze Heat, Aqua Glass, Broadcast Card)
+        │   ├── canvas-renderer.ts   # Pure HTML5 Canvas 2D 9:16 (1080x1920) renderer (Poster + Overlay)
+        │   └── export.ts            # canvas.toBlob -> Web Share API (files) + <a download> fallback
+        └── components/
+            └── ShareRecapSheet.svelte # Mobile-first 9:16 preview & customization sheet (Ranking + HistoryDetail)
+```
+
+- **Why `src/shared/recap/` is separate from `src/web/lib/recap/`:** Keeping metric derivation, partner tie-breaking, and vibe badge selection pure TypeScript with zero DOM/Canvas imports enables fast, deterministic Vitest unit tests (`tests/player-recap.test.ts`) without mocking HTML5 Canvas.
+
+### 12.3 Core TypeScript Interfaces (`src/shared/recap/types.ts`)
+
+```ts
+export const RECAP_CANVAS_WIDTH = 1080;
+export const RECAP_CANVAS_HEIGHT = 1920; // Strictly 9:16 full-screen (IG Story / WA Status)
+
+export type RecapOutcome = 'W' | 'L' | 'D';
+
+export type RecapVibeKey =
+  | 'mvp'
+  | 'hot_streak'
+  | 'clutch'
+  | 'smash_machine'
+  | 'iron_lung'
+  | 'point_hunter'
+  | 'cardio_enjoyer';
+
+export type RecapStyleId = 'noir_volt' | 'blaze_heat' | 'aqua_glass' | 'broadcast_card';
+export type RecapBackgroundMode = 'poster' | 'overlay';
+
+export interface RecapMatchItem {
+  matchNumber: number; // 1-based chronological index for this player
+  roundNumber: number;
+  courtNumber: number;
+  outcome: RecapOutcome;
+  pointsFor: number;
+  pointsAgainst: number;
+  margin: number; // pointsFor - pointsAgainst
+  partnerId: string | null; // null in Singles
+}
+
+export interface RecapPartnerHighlight {
+  sessionPlayerId: string;
+  displayName: string;
+  games: number;
+  wins: number;
+  winRatePct: number; // integer 0..100
+  pointDiff: number;
+}
+
+export interface RecapMatchHighlight {
+  pointsFor: number;
+  pointsAgainst: number;
+  margin: number;
+  roundNumber: number;
+  courtNumber: number;
+}
+
+export interface PlayerSessionRecap {
+  sessionPlayerId: string;
+  displayName: string;
+  rank: number | null;              // 1..N (standard competition ranking); null if 0 completed matches
+  totalRankedPlayers: number;       // count of players in session with >= 1 completed match
+  sessionTitle: string;
+  sessionDateIso: string;           // session.startedAt
+  durationMinutes: number | null;   // derived from endedAt - startedAt; null if session still active
+  format: SessionFormat;
+  scheduleMode: ScheduleMode;
+  perCourtQueue: boolean;
+  courtCount: number;
+
+  // Hero stats (Strava Distance / Pace / Elevation equivalents)
+  gamesPlayed: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRatePct: number;               // Math.round((wins / gamesPlayed) * 100), 0 if gamesPlayed === 0
+  pointsFor: number;
+  pointsAgainst: number;
+  pointDiff: number;
+  avgPointsPerMatch: number;        // 1-decimal rounded (e.g. 19.4)
+  americanoPoints: number | null;   // populated only when scheduleMode === 'americano'
+
+  // Form & Streaks
+  matches: RecapMatchItem[];        // chronological order with exact scores
+  longestWinStreak: number;
+  currentStreak: { type: RecapOutcome; count: number } | null;
+
+  // Playful Highlights
+  bestPartner: RecapPartnerHighlight | null;
+  biggestWin: RecapMatchHighlight | null;
+  clutchestWin: RecapMatchHighlight | null;
+  vibeKey: RecapVibeKey | null;     // null only when gamesPlayed === 0
+}
+
+export interface ShareCardOptions {
+  style: RecapStyleId;              // 'noir_volt' | 'blaze_heat' | 'aqua_glass' | 'broadcast_card'
+  background: RecapBackgroundMode;  // 'poster' (full 9:16) | 'overlay' (transparent 9:16 PNG)
+  locale: 'id' | 'en';
+}
+```
+
+### 12.4 Deterministic Computation Rules (`computePlayerSessionRecap`)
+
+1. **Chronological Match Extraction:**
+   - Sort `snapshot.rounds` by `roundNumber ASC`, and within each round sort `matches` by `courtNumber ASC`. This produces true chronological order for `round_by_round`, `full_schedule`, `americano`, and `per_court_queue` sessions alike.
+   - Include only matches where `status === 'completed' && teamAScore !== null && teamBScore !== null` and `sessionPlayerId` is present in `teamA` or `teamB`.
+   - Outcome: `pointsFor > pointsAgainst` -> `'W'`, `pointsFor < pointsAgainst` -> `'L'`, equal -> `'D'`.
+2. **Leaderboard Rank (Tie-Safe Standard Competition Ranking):**
+   - Scan `snapshot.leaderboard` (which contains all players with `>= 1` completed match).
+   - Two consecutive entries share the same rank when their sorting keys are equal (`americanoPoints`, `pointDiff`, `wins` in Americano; `wins`, `pointDiff`, `pointsFor` in standard modes). Otherwise `rank = index + 1`.
+   - `totalRankedPlayers = snapshot.leaderboard.length`. If the player has `gamesPlayed === 0`, `rank = null`.
+3. **Session Duration:**
+   - If `session.endedAt` is non-null and `Date.parse(endedAt) > Date.parse(startedAt)`, set `durationMinutes = Math.max(1, Math.round((endMs - startMs) / 60000))`.
+   - Otherwise `durationMinutes = null` (omitted on the card so active sessions never display drifting or misleading durations).
+4. **Best Partner Tie-Breaking (Doubles Only):**
+   - If `session.format === 'singles'`, return `null`.
+   - Otherwise aggregate all completed matches by teammate `partnerId` (`>= 1` match together). Sort candidates by:
+     1. `wins` DESC
+     2. `winRatePct` DESC
+     3. `pointDiff` DESC
+     4. `games` DESC
+     5. `displayName.localeCompare(...)` ASC (deterministic final tie-breaker)
+5. **Biggest Win & Clutchest Win:**
+   - `biggestWin`: completed `'W'` with highest `margin` (tie-break: higher `pointsFor`, then latest `roundNumber`).
+   - `clutchestWin`: completed `'W'` with `1 <= margin <= 2` and lowest `margin` (tie-break: higher `pointsFor` so `22-20`/`30-29` beats `21-19`, then latest `roundNumber`); `null` if none.
+6. **Playful Vibe Badge Priority Tree (`vibeKey`):**
+   Evaluated strictly top-to-bottom for any player with `gamesPlayed >= 1` (first match wins; mapped to bilingual ID/EN labels via i18n):
+   1. `mvp`: `rank === 1 && gamesPlayed >= 2`
+   2. `hot_streak`: `longestWinStreak >= 3`
+   3. `clutch`: `clutchestWin !== null && wins >= 1`
+   4. `smash_machine`: `winRatePct >= 65 && pointDiff >= 10`
+   5. `iron_lung`: `gamesPlayed >= maxGamesPlayedInSession && gamesPlayed >= 4` (where `maxGamesPlayedInSession` is `max(entry.gamesPlayed)` across `snapshot.leaderboard`)
+   6. `point_hunter`: `avgPointsPerMatch >= 18 || (scheduleMode === 'americano' && (americanoPoints ?? 0) >= 50)`
+   7. `cardio_enjoyer`: universal playful fallback for any remaining player with `gamesPlayed >= 1`
+
+### 12.5 Canvas 2D Rendering Pipeline & Strict CSP Compliance
+
+All images are rendered natively with the **HTML5 Canvas 2D API** (no `html2canvas`, no SVG `foreignObject`, no external CDNs).
+
+#### Canvas Output Specs & Visual Variants
+All exports use **full-screen `9:16` (`1080 × 1920`)** exclusively for Instagram Stories & WhatsApp Status, with IG/WA safe zones (`y = 0..200px` top and `y = 1700..1920px` bottom clear of OS/app chrome).
+
+| Background Mode | Internal Pixel Size | Background | Available Styles (`RecapStyleId`) |
+| :--- | :--- | :--- | :--- |
+| `poster` | `1080 × 1920` (`9:16`) | Full editorial/athletic background per style | `noir_volt`, `blaze_heat`, `aqua_glass`, `broadcast_card` |
+| `overlay` | `1080 × 1920` (`9:16`) | True alpha `rgba(0,0,0,0)` (`ctx.clearRect`) for court photos | `noir_volt`, `blaze_heat`, `aqua_glass`, `broadcast_card` |
+
+#### Strict CSP Verification (Zero CSP Changes Required)
+Current production CSP (`src/server/entry-worker.ts` & `src/server/entry-node.ts`):
+```text
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'
+```
+
+- **Preview Without `blob:` in `img-src`:** `ShareRecapSheet.svelte` renders the live preview **directly onto a responsive `9:16` `<canvas>` element** (CSS-scaled to fit mobile viewport, backed by a checkerboard pattern CSS background behind `<canvas>` when `background === 'overlay'` so transparency is visually obvious). Because no `<img>` ever loads a `blob:` URL, `img-src 'self' data:` requires **zero loosening**.
+- **Local Font Readiness (`font-src 'self'`):** Before drawing, `canvas-renderer.ts` awaits `document.fonts.ready` (and optionally `document.fonts.load('800 64px "Plus Jakarta Sans"')` inside `try/catch`) so the locally hosted `/assets/*.woff2` `Plus Jakarta Sans` font renders crisply, falling back safely to `system-ui, -apple-system, sans-serif` if unavailable.
+- **Export Pipeline (`src/web/lib/recap/export.ts`):**
+  1. Render onto an offscreen full-resolution `<canvas>` (`1080×1920`).
+  2. Call `canvas.toBlob(cb, 'image/png')` to produce a lossless PNG `Blob` (preserving full alpha channel for `overlay`).
+  3. Wrap in `new File([blob], filename, { type: 'image/png' })`.
+  4. **Primary Share (Mobile):** Check `typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })`. If true, call `await navigator.share({ files: [file], title, text })`. Catch `DOMException` with `name === 'AbortError'` silently (user dismissed share sheet — no error toast).
+  5. **Fallback Download (Desktop / Unsupported Browsers):** Create temporary `const url = URL.createObjectURL(blob)`, trigger `<a href={url} download={filename}>`, and release memory via `setTimeout(() => URL.revokeObjectURL(url), 1000)`.
+- **Safe Filename Sanitization (`sanitizeRecapFilename`):** Normalize NFKD, strip diacritics, lowercase, replace non-`[a-z0-9]` runs with `-`, trim leading/trailing hyphens, cap slug length at 40 chars, producing `brm-recap-<player-slug>-<style>-<background>.png` (fallback slug `'player'` if empty).
+- **Canvas Text Safety:** Every dynamic string (`displayName`, `sessionTitle`, `bestPartner.displayName`) passes through a `fitCanvasText(ctx, text, maxWidth)` helper (single-line ellipsis `…` for player/partner names, max 2-line wrap + ellipsis for long session titles up to 100 chars).
+
+### 12.6 User & Rendering Sequence Flow
+
+```mermaid
+sequenceDiagram
+    actor U as Player / Host (No PIN)
+    participant UI as Ranking / HistoryDetail
+    participant S as ShareRecapSheet
+    participant COMP as computePlayerSessionRecap()
+    participant CAN as Canvas 2D Renderer
+    participant EXP as Web Share / Download
+
+    U->>UI: Tap Share icon on player row
+    UI->>S: Open sheet(snapshot, sessionPlayerId)
+    S->>COMP: Derive PlayerSessionRecap (pure TS)
+    COMP-->>S: Stats, form strip, highlights, vibeKey
+    S->>CAN: await document.fonts.ready + draw(previewCanvas, options)
+    CAN-->>U: Live preview (Poster 9:16 / 4:5 or Transparent Sticker)
+
+    opt Customize Card
+        U->>S: Switch Format / Poster Theme / Sticker Ink
+        S->>CAN: Re-draw previewCanvas immediately
+    end
+
+    U->>S: Tap "Share" or "Save PNG"
+    S->>CAN: Render full-res offscreen canvas (1080x1920 or 1080x1350)
+    CAN->>EXP: canvas.toBlob('image/png')
+    alt Web Share API supports files (iOS/Android)
+        EXP->>U: Native OS Share Sheet (IG Story / WA / TikTok)
+    else Desktop / Fallback
+        EXP->>U: Direct PNG download + revokeObjectURL
+    end
+```
+
+### 12.7 Edge Cases & QA Testability Checklist
+- **Zero Completed Matches:** Player with `gamesPlayed === 0` yields `rank: null`, `vibeKey: null`; UI disables the Share button or shows a friendly bilingual empty state ("Play at least 1 scored match to unlock recap").
+- **Tied Leaderboard Ranks:** Two players with identical `wins`, `pointDiff`, and `pointsFor` both receive the same `rank` (e.g., both `#1`), and the next player receives `#3`.
+- **Draws (`teamAScore === teamBScore`):** Counted in `draws` and shown as `'D'` in the match form strip without incrementing `wins` or `losses`, and resets win streak cleanly.
+- **Very Long Names (60-char player / 100-char session title):** Canvas text helper truncates/wraps cleanly with zero overflow or clipped overlap across `9:16`, `4:5`, and `sticker`.
+- **Singles vs. Doubles:** `bestPartner` is `null` in Singles and omitted from the card layout without leaving an awkward blank gap.
+- **Americano vs. Standard Mode:** Americano displays `americanoPoints` as a hero metric alongside games/win rate; standard modes display `W-L` record, `winRatePct`, and `pointDiff`.
+- **Per-Court Queue Ordering:** Chronological form strip (`matches[]`) orders strictly by `roundNumber ASC, courtNumber ASC` and never duplicates matches.
+- **Sticker True Transparency:** Exported `sticker` PNG verified to have alpha `0` on corner background pixels (`rgba(0,0,0,0)`).
+- **Strict CSP Zero Violations:** Opening `ShareRecapSheet`, toggling all formats/themes, and triggering download emits `0` console/CSP errors under `img-src 'self' data:` and `font-src 'self'`.
+
+

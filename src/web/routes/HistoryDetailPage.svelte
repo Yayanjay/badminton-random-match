@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown, ChevronUp, Receipt, Trash2 } from 'lucide-svelte';
+  import { ChevronDown, ChevronUp, Receipt, Share2, Trash2 } from 'lucide-svelte';
   import { api } from '$lib/api/client';
   import { i18n, t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
@@ -8,6 +8,7 @@
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
+  import ShareRecapSheet from '$lib/components/ShareRecapSheet.svelte';
 
   interface Props {
     sessionId: string;
@@ -21,6 +22,12 @@
   let courtFilter = $state<number | 'all'>('all');
   let deleteConfirmOpen = $state(false);
   let busy = $state(false);
+  let shareSheetOpen = $state(false);
+  let sharePlayerId = $state<string | null>(null);
+
+  const hasShareableRecap = $derived(
+    Boolean(snapshot?.leaderboard.some((r) => r.gamesPlayed > 0)),
+  );
 
   const playersMap = $derived.by(() => {
     const map = new Map<string, SessionPlayerDto>();
@@ -96,6 +103,11 @@
     return '0';
   }
 
+  function openShareRecap(playerId?: string) {
+    sharePlayerId = playerId ?? snapshot?.leaderboard.find((r) => r.gamesPlayed > 0)?.sessionPlayerId ?? null;
+    shareSheetOpen = true;
+  }
+
   async function deleteSession() {
     if (!snapshot || busy) return;
     busy = true;
@@ -137,9 +149,21 @@
         {t('hist.players_count', { n: snapshot.players.length })}
       </p>
       <div class="mt-4 flex flex-wrap gap-2">
+        {#if hasShareableRecap}
+          <Button
+            variant="default"
+            size="sm"
+            class="h-11"
+            onclick={() => openShareRecap()}
+          >
+            <Share2 size={16} strokeWidth={1.75} />
+            <span>{t('recap.title')}</span>
+          </Button>
+        {/if}
         <Button
           variant="outline"
           size="sm"
+          class="h-11"
           onclick={() => app.navigate(`/cost/${encodeURIComponent(snapshot!.session.id)}`)}
         >
           <Receipt size={16} />
@@ -156,16 +180,19 @@
           <table class="w-full border-collapse text-sm">
             <thead>
               <tr class="border-b border-border bg-muted text-xs font-semibold text-muted-foreground">
-                <th class="w-10 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
+                <th class="w-8 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
                 <th class="py-2.5 text-left">{t('lb.player')}</th>
                 {#if snapshot.session.scheduleMode === 'americano'}
-                  <th class="w-14 py-2.5 text-right">{t('lb.points')}</th>
-                  <th class="w-14 py-2.5 pr-3 text-right">{t('lb.diff')}</th>
+                  <th class="w-12 py-2.5 text-right">{t('lb.points')}</th>
+                  <th class="w-12 py-2.5 text-right">{t('lb.diff')}</th>
                 {:else}
-                  <th class="w-11 py-2.5 text-right">{t('lb.wins')}</th>
-                  <th class="w-11 py-2.5 text-right">{t('lb.losses')}</th>
-                  <th class="w-14 py-2.5 pr-3 text-right">{t('lb.diff')}</th>
+                  <th class="w-9 py-2.5 text-right">{t('lb.wins')}</th>
+                  <th class="w-9 py-2.5 text-right">{t('lb.losses')}</th>
+                  <th class="w-12 py-2.5 text-right">{t('lb.diff')}</th>
                 {/if}
+                <th class="w-11 py-2.5 pr-1 text-right">
+                  <span class="sr-only">{t('recap.title')}</span>
+                </th>
               </tr>
             </thead>
             <tbody class="divide-y divide-border">
@@ -179,12 +206,14 @@
                   >
                     {idx + 1}
                   </td>
-                  <td class="py-3 pr-2 font-semibold text-foreground">{row.displayName}</td>
+                  <td class="max-w-0 py-3 pr-2 font-semibold text-foreground">
+                    <div class="truncate">{row.displayName}</div>
+                  </td>
                   {#if snapshot.session.scheduleMode === 'americano'}
                     <td class="py-3 text-right font-bold text-primary tabular-nums">
                       {row.americanoPoints}
                     </td>
-                    <td class="py-3 pr-3 text-right font-semibold tabular-nums">
+                    <td class="py-3 text-right font-semibold tabular-nums">
                       {formatDiff(row.pointDiff)}
                     </td>
                   {:else}
@@ -192,7 +221,7 @@
                     <td class="py-3 text-right text-muted-foreground tabular-nums">{row.losses}</td>
                     <td
                       class={cn(
-                        'py-3 pr-3 text-right font-semibold tabular-nums',
+                        'py-3 text-right font-semibold tabular-nums',
                         row.pointDiff > 0
                           ? 'text-success'
                           : row.pointDiff < 0
@@ -203,6 +232,19 @@
                       {formatDiff(row.pointDiff)}
                     </td>
                   {/if}
+                  <td class="py-1 pr-1 text-right">
+                    {#if row.gamesPlayed > 0}
+                      <button
+                        type="button"
+                        aria-label={`${t('recap.title')} ${row.displayName}`}
+                        title={t('recap.title')}
+                        class="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-primary"
+                        onclick={() => openShareRecap(row.sessionPlayerId)}
+                      >
+                        <Share2 size={16} strokeWidth={1.75} />
+                      </button>
+                    {/if}
+                  </td>
                 </tr>
               {/each}
             </tbody>
@@ -344,4 +386,11 @@
   {busy}
   onConfirm={() => void deleteSession()}
   onCancel={() => (deleteConfirmOpen = false)}
+/>
+
+<ShareRecapSheet
+  open={shareSheetOpen}
+  {snapshot}
+  initialPlayerId={sharePlayerId}
+  onClose={() => (shareSheetOpen = false)}
 />

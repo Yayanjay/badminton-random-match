@@ -9,9 +9,12 @@
   import Card from '$lib/components/ui/Card.svelte';
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
   import Select from '$lib/components/ui/Select.svelte';
+  import ShareRecapSheet from '$lib/components/ShareRecapSheet.svelte';
 
   let tab = $state<'session' | 'alltime'>('session');
   let expandedId = $state<string | null>(null);
+  let shareSheetOpen = $state(false);
+  let sharePlayerId = $state<string | null>(null);
 
   // All-time filters
   let clubs = $state<ClubDto[]>([]);
@@ -65,6 +68,11 @@
     return '0';
   }
 
+  function openShareRecap(playerId?: string) {
+    sharePlayerId = playerId ?? snapshot?.leaderboard.find((r) => r.gamesPlayed > 0)?.sessionPlayerId ?? null;
+    shareSheetOpen = true;
+  }
+
   async function copyClubLeaderboardLink() {
     if (!clubFilter) return;
     const ok = await copyTextToClipboard(getClubLeaderboardUrl(clubFilter));
@@ -96,26 +104,42 @@
         <p class="text-sm text-muted-foreground">{t('lb.empty')}</p>
       </Card>
     {:else}
-      {#if isAmericano}
-        <p class="text-xs font-medium text-muted-foreground">{t('lb.americano_note')}</p>
-      {/if}
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        {#if isAmericano}
+          <p class="text-xs font-medium text-muted-foreground">{t('lb.americano_note')}</p>
+        {:else}
+          <div></div>
+        {/if}
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-11 shrink-0"
+          onclick={() => openShareRecap()}
+        >
+          <Share2 size={16} strokeWidth={1.75} />
+          <span>{t('recap.title')}</span>
+        </Button>
+      </div>
 
       <Card class="overflow-hidden">
         <table class="w-full border-collapse text-sm">
           <thead>
             <tr class="border-b border-border bg-muted text-xs font-semibold text-muted-foreground">
-              <th class="w-10 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
+              <th class="w-8 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
               <th class="py-2.5 text-left">{t('lb.player')}</th>
               {#if isAmericano}
-                <th class="w-14 py-2.5 text-right">{t('lb.points')}</th>
-                <th class="w-14 py-2.5 text-right">{t('lb.diff')}</th>
-                <th class="w-12 py-2.5 pr-3 text-right">{t('lb.wins')}</th>
+                <th class="w-12 py-2.5 text-right">{t('lb.points')}</th>
+                <th class="w-12 py-2.5 text-right">{t('lb.diff')}</th>
+                <th class="w-10 py-2.5 text-right">{t('lb.wins')}</th>
               {:else}
-                <th class="w-11 py-2.5 text-right">{t('lb.wins')}</th>
-                <th class="w-11 py-2.5 text-right">{t('lb.losses')}</th>
-                <th class="hidden w-12 py-2.5 text-right min-[380px]:table-cell">{t('lb.played')}</th>
-                <th class="w-14 py-2.5 pr-3 text-right">{t('lb.diff')}</th>
+                <th class="w-9 py-2.5 text-right">{t('lb.wins')}</th>
+                <th class="w-9 py-2.5 text-right">{t('lb.losses')}</th>
+                <th class="hidden w-11 py-2.5 text-right min-[420px]:table-cell">{t('lb.played')}</th>
+                <th class="w-12 py-2.5 text-right">{t('lb.diff')}</th>
               {/if}
+              <th class="w-11 py-2.5 pr-1 text-right">
+                <span class="sr-only">{t('recap.title')}</span>
+              </th>
             </tr>
           </thead>
           <tbody class="divide-y divide-border">
@@ -133,7 +157,7 @@
                 >
                   {idx + 1}
                 </td>
-                <td class="py-3.5 pr-2 font-semibold text-foreground">
+                <td class="max-w-0 py-3.5 pr-2 font-semibold text-foreground">
                   <div class="truncate">{row.displayName}</div>
                   {#if expandedId === row.sessionPlayerId}
                     <div class="mt-0.5 text-xs font-normal text-muted-foreground">
@@ -157,7 +181,7 @@
                   >
                     {formatDiff(row.pointDiff)}
                   </td>
-                  <td class="py-3.5 pr-3 text-right text-muted-foreground tabular-nums">
+                  <td class="py-3.5 text-right text-muted-foreground tabular-nums">
                     {row.wins}
                   </td>
                 {:else}
@@ -165,12 +189,12 @@
                     {row.wins}
                   </td>
                   <td class="py-3.5 text-right text-muted-foreground tabular-nums">{row.losses}</td>
-                  <td class="hidden py-3.5 text-right text-muted-foreground tabular-nums min-[380px]:table-cell">
+                  <td class="hidden py-3.5 text-right text-muted-foreground tabular-nums min-[420px]:table-cell">
                     {row.gamesPlayed}
                   </td>
                   <td
                     class={cn(
-                      'py-3.5 pr-3 text-right font-semibold tabular-nums',
+                      'py-3.5 text-right font-semibold tabular-nums',
                       row.pointDiff > 0
                         ? 'text-success'
                         : row.pointDiff < 0
@@ -181,6 +205,22 @@
                     {formatDiff(row.pointDiff)}
                   </td>
                 {/if}
+                <td class="py-1.5 pr-1 text-right">
+                  {#if row.gamesPlayed > 0}
+                    <button
+                      type="button"
+                      aria-label={`${t('recap.title')} ${row.displayName}`}
+                      title={t('recap.title')}
+                      class="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-primary"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        openShareRecap(row.sessionPlayerId);
+                      }}
+                    >
+                      <Share2 size={16} strokeWidth={1.75} />
+                    </button>
+                  {/if}
+                </td>
               </tr>
             {/each}
           </tbody>
@@ -309,3 +349,10 @@
     </div>
   {/if}
 </div>
+
+<ShareRecapSheet
+  open={shareSheetOpen}
+  snapshot={snapshot}
+  initialPlayerId={sharePlayerId}
+  onClose={() => (shareSheetOpen = false)}
+/>

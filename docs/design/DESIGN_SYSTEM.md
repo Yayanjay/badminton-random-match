@@ -544,3 +544,84 @@ Keep keys flat and dotted. Use `{placeholders}` and `Intl.DateTimeFormat` / `Int
 | `ROUND_ALREADY_STARTED` | Round already started. Swap is closed. | Ronde sudah dimulai. Tukar pemain ditutup. |
 | Payload too large | File is larger than 5 MB. | Ukuran file lebih dari 5 MB. |
 | Generic / unknown | Something went wrong. Try again. | Terjadi kesalahan. Coba lagi. |
+
+
+---
+
+## 6. Per-Session Player Social Share Card (`ZAY-51` — Strava-Style 9:16 Story & WA Status Recap)
+
+A **100% client-side, zero-PIN** personal session recap card generator accessible to all players (Read-Only & Host) from `RankingPage.svelte` ("This session" tab) and `HistoryDetailPage.svelte`. Aligned 1:1 with `docs/ARCHITECTURE.md` Section 12 (`src/shared/recap/types.ts`) and the approved explorations in `docs/design/share-card-explorations.html`.
+
+### 6.1 Design Direction & Locked Scope
+- **Strictly `9:16` Full-Screen (`1080 × 1920`):** Built exclusively for Instagram Stories and WhatsApp Status (no `4:5` Feed mode). Safe zones (`0–210px` top, `1700–1920px` bottom) keep OS bars, IG profile headers, and reply inputs clear of content.
+- **2 Background Modes (`RecapBackgroundMode`):**
+  - **`poster`:** Full-bleed styled `1080 × 1920` poster ready to post directly.
+  - **`overlay`:** True alpha-transparent `1080 × 1920` PNG (`rgba(0,0,0,0)` via `ctx.clearRect`) designed to drop cleanly onto a player's court selfie or GOR photo in IG Story / WA Status, keeping the central photo area open.
+- **4 Distinct Editorial/Sports Styles (`RecapStyleId`):**
+  1. **`noir_volt` (Noir Volt — Hitam Hijau Neon):** Carbon `#06080B` + acid volt `#CCFF00` + corner reticles + giant asymmetric Win Rate / Americano Pts + real **match momentum score bars** (`21–15`, `18–21`, `22–20`).
+  2. **`blaze_heat` (Blaze Heat — Merah Oranye Gradient):** Strava-classic `#D91600 → #FF4500 → #FF8C00` gradient in Poster mode, and open vertical telemetry stack anchored by a crisp `#FF5500` left accent bar + glowing form dots in Overlay mode.
+  3. **`aqua_glass` (Aqua Glass — Transparent Water Glass):** Deep refractive ocean mesh + light orbs (Poster) and floating translucent frosted water-glass top pill + bottom dock with specular white top-edge highlight leaving ~65% of the photo open (Overlay).
+  4. **`broadcast_card` (Broadcast Card — Modern Score Card):** Swiss editorial off-white `#F6F5F0` + `#0B0F17` + `#2563EB` match-by-match score sheet in Poster mode, and crisp broadcast lower-third score strip (`M1..M6`) + top-right session chip in Overlay mode.
+- **Single-Player Per-Session Only:** Always focused on 1 chosen player (`PlayerSessionRecap`), with 7 warm bilingual `vibeKey` titles so even a `0–4` night is hilarious and shareable.
+
+### 6.2 Mobile Entry Points & `ShareRecapSheet.svelte` Ergonomics (`375px`)
+
+#### Entry Points (Zero PIN, Zero Horizontal Overflow at `360–375px`)
+1. **`RankingPage.svelte` ("This session" tab):**
+   - Header `"Share recap"` (`Bagikan recap`) CTA button (`Button variant="outline" size="sm" h-11`) above the table whenever `≥1` player has `gamesPlayed > 0`.
+   - Compact `44×44px` trailing `Share2` icon trigger on each player row (`stopPropagation()`).
+2. **`HistoryDetailPage.svelte`:**
+   - `"Share recap"` (`Button variant="default" size="sm" h-11`) beside `"Cost split"` in the Summary card whenever `≥1` player has `gamesPlayed > 0`.
+   - Same `44×44px` trailing `Share2` icon trigger on each leaderboard row.
+
+#### `ShareRecapSheet.svelte` Layout (`Sheet.svelte` bottom drawer on `<640px`, modal on `≥640px`)
+- **Player Selector:** `Select.svelte` listing players with `≥1` completed match (pre-selects clicked player or `#1`).
+- **Live `9:16` `<canvas>` Preview Stage:** Centered `aspect-[9/16]` canvas capped at `max-h-[42dvh]` with subtle CSS checkerboard (`repeating-conic-gradient`) behind `<canvas>` when `background === 'overlay'` + 1-line helper hint.
+- **Background Toggle:** 2-way `SegmentedControl` (`Poster` | `Overlay Transparan`).
+- **4 Style Buttons (`grid-cols-2 sm:grid-cols-4`, `min-h-[44px]`):** Swatch preview + crisp label for `Noir Volt`, `Blaze Heat`, `Aqua Glass`, `Broadcast`.
+- **Sticky Bottom Action Bar:** `[ Save PNG (outline) ]` + `[ Share (primary) ]` when `navigator.canShare({ files })` is available, or single full-width primary `[ Save PNG ]` on desktop.
+
+### 6.3 Bilingual Share Card Copy Dictionary (`en.json` & `id.json`)
+
+| Key | EN | ID |
+| :--- | :--- | :--- |
+| `recap.title` | Share recap | Bagikan recap |
+| `recap.player` | Player | Pemain |
+| `recap.empty` | Play at least 1 scored match to unlock recap. | Mainkan minimal 1 match berskor untuk membuka recap. |
+| `recap.bg_poster` | Poster | Poster |
+| `recap.bg_overlay` | Transparent Overlay | Overlay Transparan |
+| `recap.overlay_hint` | 9:16 transparent PNG — drop directly onto your Story/Status photo. | PNG transparan 9:16 — tempel langsung ke foto Story/Status. |
+| `recap.style.noir_volt` | Noir Volt | Noir Volt |
+| `recap.style.blaze_heat` | Blaze Heat | Blaze Heat |
+| `recap.style.aqua_glass` | Aqua Glass | Aqua Glass |
+| `recap.style.broadcast_card` | Score Card | Score Card |
+| `recap.action.share` | Share | Bagikan |
+| `recap.action.save` | Save PNG | Simpan PNG |
+| `recap.toast.saved` | Recap PNG saved | PNG recap tersimpan |
+| `recap.toast.error` | Could not create image. Try again. | Gagal membuat gambar. Coba lagi. |
+| `recap.stat.win_rate` | Win rate | Rasio menang |
+| `recap.stat.matches` | Matches | Match |
+| `recap.stat.record` | Record | Rekor |
+| `recap.stat.points` | Points | Poin |
+| `recap.stat.americano_pts` | Total pts | Total poin |
+| `recap.stat.diff` | Point diff | Selisih poin |
+| `recap.stat.avg` | Avg / match | Rata-rata |
+| `recap.stat.streak` | {n}W streak | {n}W beruntun |
+| `recap.stat.best_duo` | Best duo | Partner terbaik |
+| `recap.stat.clutch_win` | Clutch | Menang tipis |
+| `recap.stat.biggest_win` | Biggest win | Menang telak |
+| `recap.stat.of_players` | OF {n} | DARI {n} |
+| `recap.vibe.mvp` | Session MVP | MVP Sesi |
+| `recap.vibe.mvp_sub` | Top of the court tonight. | Penguasa lapangan malam ini. |
+| `recap.vibe.hot_streak` | On Fire | Lagi Gacor |
+| `recap.vibe.hot_streak_sub` | Unstoppable win streak. | Menang beruntun tanpa rem. |
+| `recap.vibe.clutch` | Clutch Finisher | Raja Deuce |
+| `recap.vibe.clutch_sub` | Ice cold on match point. | Mental baja di poin kritis. |
+| `recap.vibe.smash_machine` | Smash Machine | Mesin Smash |
+| `recap.vibe.smash_machine_sub` | Dominant points all session. | Poin dominan sepanjang sesi. |
+| `recap.vibe.iron_lung` | Iron Lung | Napas Kuda |
+| `recap.vibe.iron_lung_sub` | Non-stop rallies, zero quit. | Paling rajin main, anti capek. |
+| `recap.vibe.point_hunter` | Point Hunter | Pemburu Poin |
+| `recap.vibe.point_hunter_sub` | Every rally racked up points. | Tiap reli selalu panen poin. |
+| `recap.vibe.cardio_enjoyer` | Cardio Enjoyer | Cari Keringat |
+| `recap.vibe.cardio_enjoyer_sub` | Score is temporary, sweat is forever. | Skor cuma angka, keringat yang utama. |

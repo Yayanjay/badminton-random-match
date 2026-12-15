@@ -136,6 +136,7 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
       viewport: { width: 375, height: 667 },
       hasTouch: true,
       locale: 'en-US',
+      acceptDownloads: true,
     });
 
     hostPage = await hostCtx.newPage();
@@ -291,6 +292,83 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
     await hostPage.getByRole('button', { name: 'Back', exact: true }).click();
     await hostPage.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'History' }).click();
     await waitVisible(hostPage.getByText('Round by round'));
+
+    // 10b. Read-Only Player (zero PIN) 9:16 Share Recap on Completed History Detail (ZAY-52/53)
+    await playerPage.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'History' }).click();
+    await waitVisible(playerPage.getByText('Round by round'));
+    await playerPage.getByText('Round by round').first().click();
+    await waitVisible(playerPage.getByRole('button', { name: 'Share recap', exact: true }));
+    await playerPage.getByRole('button', { name: 'Share recap', exact: true }).click();
+
+    const previewCanvas = playerPage.getByTestId('recap-preview-canvas');
+    await waitVisible(previewCanvas);
+    const canvasDims = await previewCanvas.evaluate((el) => {
+      const c = el as HTMLCanvasElement;
+      return { width: c.width, height: c.height };
+    });
+    expect(canvasDims).toEqual({ width: 1080, height: 1920 });
+
+    // Switch through all 4 styles in Poster & Transparent Overlay modes
+    for (const styleLabel of ['Noir Volt', 'Blaze Heat', 'Aqua Glass', 'Score Card']) {
+      await playerPage.getByRole('radio', { name: styleLabel }).click();
+      await playerPage.waitForTimeout(80);
+    }
+
+    // Switch to Transparent Overlay and verify true alpha=0 corners + opaque foreground across all 4 styles
+    await playerPage.getByRole('tab', { name: 'Transparent Overlay' }).click();
+    const overlayStyles = [
+      { label: 'Noir Volt', id: 'noir_volt' },
+      { label: 'Blaze Heat', id: 'blaze_heat' },
+      { label: 'Aqua Glass', id: 'aqua_glass' },
+      { label: 'Score Card', id: 'broadcast_card' },
+    ];
+    for (const style of overlayStyles) {
+      await playerPage.getByRole('radio', { name: style.label }).click();
+      await playerPage.waitForTimeout(120);
+      expect(await previewCanvas.getAttribute('data-style')).toBe(style.id);
+      const alphaCheck = await previewCanvas.evaluate((el) => {
+        const c = el as HTMLCanvasElement;
+        const ctx = c.getContext('2d');
+        if (!ctx) return { cornerAlphas: [-1], hasOpaque: false };
+        const cornerAlphas = [
+          ctx.getImageData(0, 0, 1, 1).data[3] ?? -1,
+          ctx.getImageData(c.width - 1, 0, 1, 1).data[3] ?? -1,
+          ctx.getImageData(0, c.height - 1, 1, 1).data[3] ?? -1,
+          ctx.getImageData(c.width - 1, c.height - 1, 1, 1).data[3] ?? -1,
+        ];
+        const sample = ctx.getImageData(0, 0, c.width, c.height).data;
+        let hasOpaque = false;
+        for (let i = 3; i < sample.length; i += 400) {
+          if ((sample[i] ?? 0) > 100) {
+            hasOpaque = true;
+            break;
+          }
+        }
+        return { cornerAlphas, hasOpaque };
+      });
+      expect(alphaCheck.cornerAlphas).toEqual([0, 0, 0, 0]);
+      expect(alphaCheck.hasOpaque).toBe(true);
+    }
+
+    // Check 375px zero horizontal overflow while sheet is open
+    const sheetOverflow = await playerPage.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(sheetOverflow).toBe(false);
+
+    // Trigger Save PNG download and verify valid PNG file bytes
+    const [pngDownload] = await Promise.all([
+      playerPage.waitForEvent('download'),
+      playerPage.getByRole('button', { name: 'Save PNG' }).click(),
+    ]);
+    expect(pngDownload.suggestedFilename()).toMatch(/^brm-recap-.*-broadcast_card-overlay\.png$/);
+    const pngPath = path.join(tmpDir, pngDownload.suggestedFilename());
+    await pngDownload.saveAs(pngPath);
+    const pngBytes = fs.readFileSync(pngPath);
+    expect(pngBytes.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    // Close Share Recap sheet
+    await playerPage.getByRole('dialog', { name: 'Share recap' }).getByRole('button', { name: 'Close' }).click();
 
     // 11. JSON Backup Export & Malformed Import Rejection & Valid Restore
     await hostPage.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'More' }).click();
