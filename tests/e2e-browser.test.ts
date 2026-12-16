@@ -837,3 +837,417 @@ describe('Playwright 375px Host-Only Payment Accounts & Copy Summary E2E (ZAY-57
     expect(playerPaymentRequests).toEqual([]);
   }, 60_000);
 });
+
+describe('Playwright 375px Public /leaderboard/:clubId Option B — Share Recap & Recent Club Sessions (ZAY-62)', () => {
+  let browser: Browser;
+  let serverProc: ChildProcess | null = null;
+  let tmpDir: string;
+  let baseUrl: string;
+  let hostCtx: BrowserContext;
+  let visitorCtx: BrowserContext;
+  let hostPage: Page;
+  let visitorPage: Page;
+
+  let clubAId = '';
+  let clubBId = '';
+  let clubBPlayers: { id: string; name: string }[] = [];
+  let clubALiveSessionId = '';
+
+  const visitorErrors: string[] = [];
+  const visitorUnauthorized: string[] = [];
+  const visitorPaymentRequests: string[] = [];
+
+  async function assertNoHorizontalOverflow(page: Page) {
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(overflow).toBe(false);
+  }
+
+  async function assertCanvasRendered(page: Page, expectTransparentCorners: boolean) {
+    const canvas = page.getByTestId('recap-preview-canvas');
+    await waitVisible(canvas);
+    await expect
+      .poll(
+        async () =>
+          canvas.evaluate(
+            (el, transparent) => {
+              const c = el as HTMLCanvasElement;
+              if (c.width !== 1080 || c.height !== 1920) return false;
+              const ctx = c.getContext('2d');
+              if (!ctx) return false;
+              const corners = [
+                ctx.getImageData(0, 0, 1, 1).data[3] ?? -1,
+                ctx.getImageData(c.width - 1, 0, 1, 1).data[3] ?? -1,
+                ctx.getImageData(0, c.height - 1, 1, 1).data[3] ?? -1,
+                ctx.getImageData(c.width - 1, c.height - 1, 1, 1).data[3] ?? -1,
+              ];
+              const cornersOk = transparent
+                ? corners.every((a) => a === 0)
+                : corners.every((a) => a > 200);
+              if (!cornersOk) return false;
+              const data = ctx.getImageData(0, 0, c.width, c.height).data;
+              for (let i = 3; i < data.length; i += 400) {
+                if ((data[i] ?? 0) > 100) return true;
+              }
+              return false;
+            },
+            expectTransparentCorners,
+          ),
+        { timeout: 5000 },
+      )
+      .toBe(true);
+  }
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brm-e2e-lb-'));
+    const port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = await startCompiledServer({
+      port,
+      dbPath: path.join(tmpDir, 'e2e-lb.sqlite'),
+      hostPin: '468246',
+    });
+
+    browser = await chromium.launch({
+      executablePath: CHROME_PATH,
+      headless: true,
+      args: ['--no-sandbox'],
+    });
+
+    hostCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+    visitorCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+
+    await visitorCtx.addInitScript(() => {
+      window.addEventListener('securitypolicyviolation', (e) => {
+        console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI}`);
+      });
+    });
+
+    hostPage = await hostCtx.newPage();
+    visitorPage = await visitorCtx.newPage();
+
+    visitorPage.on('pageerror', (err) => visitorErrors.push(`pageerror: ${err.message}`));
+    visitorPage.on('console', (msg) => {
+      if (msg.type() === 'error') visitorErrors.push(`console.error: ${msg.text()}`);
+    });
+    visitorPage.on('request', (req) => {
+      if (req.url().includes('/api/payment-accounts') || req.url().includes('payment-accounts')) {
+        visitorPaymentRequests.push(`${req.method()} ${req.url()}`);
+      }
+    });
+    visitorPage.on('response', (res) => {
+      if (res.status() === 401) {
+        visitorUnauthorized.push(`${res.status()} ${res.url()}`);
+      }
+      if (res.url().includes('/api/payment-accounts') || res.url().includes('payment-accounts')) {
+        visitorPaymentRequests.push(`RES ${res.status()} ${res.url()}`);
+      }
+    });
+
+    // Unlock Host PIN via UI, then seed Club A & Club B sessions via authenticated API
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('button', { name: 'Read only' }).click();
+    await enterPinInModal(hostPage, '468246');
+    await waitVisible(hostPage.getByRole('button', { name: 'Host' }));
+
+    const seeded = await hostPage.evaluate(async () => {
+      async function apiJson<T>(url: string, method: string, body?: unknown): Promise<T> {
+        const res = await fetch(url, {
+          method,
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) {
+          throw new Error(`${method} ${url} failed: ${res.status} ${await res.text()}`);
+        }
+        return (await res.json()) as T;
+      }
+
+      const waitMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+      const clubARes = await apiJson<{ club: { id: string } }>('/api/clubs', 'POST', {
+        name: 'Club Alpha',
+      });
+      const clubBRes = await apiJson<{ club: { id: string } }>('/api/clubs', 'POST', {
+        name: 'Club Beta',
+      });
+
+      const playersARes = await apiJson<{ players: { id: string; name: string }[] }>(
+        `/api/clubs/${encodeURIComponent(clubARes.club.id)}/players`,
+        'POST',
+        {
+          players: [
+            { name: 'Alice A' },
+            { name: 'Bob A' },
+            { name: 'Charlie A' },
+            { name: 'Diana A' },
+          ],
+        },
+      );
+      const playersBRes = await apiJson<{ players: { id: string; name: string }[] }>(
+        `/api/clubs/${encodeURIComponent(clubBRes.club.id)}/players`,
+        'POST',
+        {
+          players: [
+            { name: 'Eko B' },
+            { name: 'Fajar B' },
+            { name: 'Gita B' },
+            { name: 'Hana B' },
+          ],
+        },
+      );
+
+      interface Snapshot {
+        session: { id: string };
+        players: { id: string; displayName: string }[];
+        rounds: { matches: { id: string; teamA: string[]; teamB: string[] }[] }[];
+      }
+
+      // 1. Earlier completed session for Club A: Alice A's team wins 21-7 (+14)
+      const clubASess1 = await apiJson<Snapshot>('/api/sessions', 'POST', {
+        clubId: clubARes.club.id,
+        title: 'Club A Session 1',
+        format: 'doubles',
+        scheduleMode: 'round_by_round',
+        courtCount: 1,
+        players: playersARes.players.map((p) => ({ playerId: p.id, displayName: p.name })),
+        generateFirstRound: true,
+      });
+      const aliceSp1 = clubASess1.players.find((p) => p.displayName === 'Alice A')!.id;
+      const matchA1 = clubASess1.rounds[0]!.matches[0]!;
+      const aliceInTeamA1 = matchA1.teamA.includes(aliceSp1);
+      await apiJson(`/api/matches/${encodeURIComponent(matchA1.id)}/score`, 'PATCH', {
+        teamAScore: aliceInTeamA1 ? 21 : 7,
+        teamBScore: aliceInTeamA1 ? 7 : 21,
+      });
+      await apiJson(`/api/sessions/${encodeURIComponent(clubASess1.session.id)}`, 'PATCH', {
+        status: 'completed',
+      });
+
+      await waitMs(30);
+
+      // 2. Completed session for Club B (must NEVER leak into Club A)
+      const clubBSess1 = await apiJson<Snapshot>('/api/sessions', 'POST', {
+        clubId: clubBRes.club.id,
+        title: 'Club B Session 1',
+        format: 'doubles',
+        scheduleMode: 'round_by_round',
+        courtCount: 1,
+        players: playersBRes.players.map((p) => ({ playerId: p.id, displayName: p.name })),
+        generateFirstRound: true,
+      });
+      const matchB1 = clubBSess1.rounds[0]!.matches[0]!;
+      await apiJson(`/api/matches/${encodeURIComponent(matchB1.id)}/score`, 'PATCH', {
+        teamAScore: 21,
+        teamBScore: 10,
+      });
+      await apiJson(`/api/sessions/${encodeURIComponent(clubBSess1.session.id)}`, 'PATCH', {
+        status: 'completed',
+      });
+
+      await waitMs(30);
+
+      // 3. Active scored live session for Club A: Alice A's team loses 18-21 (-3)
+      const clubALive = await apiJson<Snapshot>('/api/sessions', 'POST', {
+        clubId: clubARes.club.id,
+        title: 'Club A Live Session',
+        format: 'doubles',
+        scheduleMode: 'round_by_round',
+        courtCount: 1,
+        players: playersARes.players.map((p) => ({ playerId: p.id, displayName: p.name })),
+        generateFirstRound: true,
+      });
+      const aliceSpLive = clubALive.players.find((p) => p.displayName === 'Alice A')!.id;
+      const matchALive = clubALive.rounds[0]!.matches[0]!;
+      const aliceInTeamALive = matchALive.teamA.includes(aliceSpLive);
+      await apiJson(`/api/matches/${encodeURIComponent(matchALive.id)}/score`, 'PATCH', {
+        teamAScore: aliceInTeamALive ? 18 : 21,
+        teamBScore: aliceInTeamALive ? 21 : 18,
+      });
+
+      return {
+        clubAId: clubARes.club.id,
+        clubBId: clubBRes.club.id,
+        clubBPlayers: playersBRes.players,
+        clubALiveSessionId: clubALive.session.id,
+      };
+    });
+
+    clubAId = seeded.clubAId;
+    clubBId = seeded.clubBId;
+    clubBPlayers = seeded.clubBPlayers;
+    clubALiveSessionId = seeded.clubALiveSessionId;
+  }, 30_000);
+
+  afterAll(async () => {
+    await hostCtx?.close().catch(() => {});
+    await visitorCtx?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await stopServer(serverProc);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('supports zero-PIN live & recent club session recaps with strict clubId isolation at 375px', async () => {
+    // 1. Read-Only visitor opens /leaderboard/:clubA (no Host PIN)
+    await visitorPage.goto(`${baseUrl}/leaderboard/${encodeURIComponent(clubAId)}`, {
+      waitUntil: 'networkidle',
+    });
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Club Alpha' }));
+    await waitVisible(visitorPage.locator('header').getByText('Live', { exact: true }));
+    await waitCount(visitorPage.getByRole('button', { name: /Read only|Host/i }), 0);
+    await waitCount(visitorPage.getByRole('navigation', { name: 'Primary' }), 0);
+
+    // Check bilingual ID/EN toggle on the Session tab label
+    await visitorPage.getByRole('button', { name: 'ID', exact: true }).click();
+    await waitVisible(visitorPage.getByRole('tab', { name: 'Sesi', exact: true }));
+    await visitorPage.getByRole('tab', { name: 'Sesi', exact: true }).click();
+    await waitVisible(visitorPage.getByRole('combobox', { name: 'Pilih sesi' }));
+    await waitVisible(visitorPage.getByRole('button', { name: 'Bagikan recap', exact: true }));
+
+    // Switch back to EN
+    await visitorPage.getByRole('button', { name: 'EN', exact: true }).click();
+    await waitVisible(visitorPage.getByRole('tab', { name: 'Session', exact: true }));
+
+    // Verify Club A Live Session is auto-selected and Live scores (+3 / -3) appear
+    const sessionSelect = visitorPage.getByRole('combobox', { name: 'Select session' });
+    await waitVisible(sessionSelect);
+    await expect.poll(() => sessionSelect.innerText()).toContain('Club A Live Session');
+    await waitVisible(visitorPage.getByRole('button', { name: 'Share recap', exact: true }));
+    await waitVisible(visitorPage.getByRole('button', { name: 'Share recap Alice A' }));
+    await waitVisible(visitorPage.getByText('+3', { exact: true }));
+    await assertNoHorizontalOverflow(visitorPage);
+
+    // 2. Per-player quick share: click Alice A's share button -> ShareRecapSheet pre-selected to Alice A
+    await visitorPage.getByRole('button', { name: 'Share recap Alice A' }).click();
+    const recapDialog = visitorPage.getByRole('dialog', { name: 'Share recap' });
+    await waitVisible(recapDialog);
+    const playerSelect = recapDialog.getByRole('combobox', { name: 'Player' });
+    expect((await playerSelect.innerText()).trim()).toBe('Alice A');
+
+    // Verify canvas renders cleanly in Poster mode
+    await assertCanvasRendered(visitorPage, false);
+
+    // Switch to Transparent Overlay mode and verify clean alpha=0 corners + opaque foreground
+    await recapDialog.getByRole('tab', { name: 'Transparent Overlay' }).click();
+    await assertCanvasRendered(visitorPage, true);
+    await assertNoHorizontalOverflow(visitorPage);
+
+    // Close sheet
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // 3. Top-level Share recap CTA opens ShareRecapSheet cleanly
+    await visitorPage.getByRole('button', { name: 'Share recap', exact: true }).click();
+    await waitVisible(recapDialog);
+    await assertCanvasRendered(visitorPage, true);
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    expect(visitorUnauthorized).toEqual([]);
+    expect(visitorPaymentRequests).toEqual([]);
+
+    // 4. Host ends Club A Live Session and starts an active session for Club B (Club B Live Session)
+    await hostPage.evaluate(
+      async ({ liveId, bId, bPlayers }) => {
+        const endRes = await fetch(`/api/sessions/${encodeURIComponent(liveId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'completed' }),
+        });
+        if (!endRes.ok) throw new Error(`End Club A live failed: ${endRes.status}`);
+
+        const startBRes = await fetch('/api/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clubId: bId,
+            title: 'Club B Live Session',
+            format: 'doubles',
+            scheduleMode: 'round_by_round',
+            courtCount: 1,
+            players: bPlayers.map((p) => ({ playerId: p.id, displayName: p.name })),
+            generateFirstRound: true,
+          }),
+        });
+        if (!startBRes.ok) throw new Error(`Start Club B live failed: ${startBRes.status}`);
+      },
+      { liveId: clubALiveSessionId, bId: clubBId, bPlayers: clubBPlayers },
+    );
+
+    // 5. Read-Only visitor reloads /leaderboard/:clubA and opens Session tab
+    await visitorPage.reload({ waitUntil: 'networkidle' });
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Club Alpha' }));
+    // Strict clubId isolation: Club A must show NO Live badge even though Club B is live!
+    await waitCount(visitorPage.locator('header').getByText('Live', { exact: true }), 0);
+
+    await visitorPage.getByRole('tab', { name: 'Session', exact: true }).click();
+    const sessionSelectAfter = visitorPage.getByRole('combobox', { name: 'Select session' });
+    await waitVisible(sessionSelectAfter);
+    // Newest ended session (Club A Live Session) is auto-selected
+    await expect.poll(() => sessionSelectAfter.innerText()).toContain('Club A Live Session');
+    await waitVisible(visitorPage.getByText('+3', { exact: true }));
+
+    // 6. Open session dropdown -> ONLY Club A's 2 sessions appear (Club B NEVER leaks)
+    await sessionSelectAfter.click();
+    const listboxId = await sessionSelectAfter.getAttribute('aria-controls');
+    expect(listboxId).toBeTruthy();
+    const listbox = visitorPage.locator(`#${listboxId}`);
+    await waitVisible(listbox);
+    const options = listbox.getByRole('option');
+    expect(await options.count()).toBe(2);
+    const listboxText = await listbox.innerText();
+    expect(listboxText).toContain('Club A Live Session');
+    expect(listboxText).toContain('Club A Session 1');
+    expect(listboxText).not.toContain('Club B Session 1');
+    expect(listboxText).not.toContain('Club B Live Session');
+    expect(listboxText).not.toContain('Live ·');
+
+    // 7. Switch to Club A Session 1 -> leaderboard updates to Session 1's scores (+14)
+    await listbox.getByRole('option', { name: /Club A Session 1/ }).click();
+    await waitVisible(visitorPage.getByText('+14', { exact: true }));
+    await waitCount(visitorPage.getByText('+3', { exact: true }), 0);
+
+    // Open ShareRecapSheet for Alice A -> verify Session 1 snapshot (Alice A won 1W-0L!)
+    await visitorPage.getByRole('button', { name: 'Share recap Alice A' }).click();
+    await waitVisible(recapDialog);
+    const playerSelectSess1 = recapDialog.getByRole('combobox', { name: 'Player' });
+    expect((await playerSelectSess1.innerText()).trim()).toBe('Alice A');
+    await playerSelectSess1.click();
+    const playerListboxId = await playerSelectSess1.getAttribute('aria-controls');
+    expect(playerListboxId).toBeTruthy();
+    const aliceOptionText = await visitorPage
+      .locator(`#${playerListboxId}`)
+      .getByRole('option', { name: /Alice A/ })
+      .innerText();
+    expect(aliceOptionText).toContain('1W–0L');
+    // Close player dropdown by selecting Alice A again
+    await visitorPage
+      .locator(`#${playerListboxId}`)
+      .getByRole('option', { name: /Alice A/ })
+      .click();
+
+    await assertCanvasRendered(visitorPage, false);
+    await assertNoHorizontalOverflow(visitorPage);
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Final mobile overflow check at 375px and 360px + zero errors/401/payment-accounts
+    for (const width of [375, 360]) {
+      await visitorPage.setViewportSize({ width, height: 667 });
+      await assertNoHorizontalOverflow(visitorPage);
+    }
+
+    expect(visitorUnauthorized).toEqual([]);
+    expect(visitorPaymentRequests).toEqual([]);
+    expect(visitorErrors).toEqual([]);
+  }, 60_000);
+});

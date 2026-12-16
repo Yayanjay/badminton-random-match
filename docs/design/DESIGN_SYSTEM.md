@@ -791,3 +791,85 @@ Appended to `buildSummaryText()` **only** when `app.isHost === true && selectedA
 | `payment_accounts.delete_desc` | This removes the account from your saved list and future session summaries. | Rekening ini akan dihapus dari daftar tersimpan dan ringkasan sesi berikutnya. |
 | `payment_accounts.saved` | Transfer account saved | Rekening transfer tersimpan |
 | `payment_accounts.deleted` | Transfer account deleted | Rekening transfer dihapus |
+
+
+---
+
+## 8. Public Club Leaderboard (`/leaderboard/:clubId`) — Share Activity Recap & Recent Sessions (`ZAY-61`)
+
+Mobile-first (`360–375px`) specification for **Option B** on `ClubLeaderboardPage.svelte`: a single public, zero-PIN shareable URL (`/leaderboard/:clubId`) where club members view **All-Time** standings, inspect the club's **active live session or up to 5 recent completed sessions**, and launch `ShareRecapSheet.svelte` (`9:16` Poster & Transparent Overlay) with **zero backend/DB changes**.
+
+### 8.1 Standalone 1-Screen Header & Tab Bar (`360–375px`)
+- **Minimal Sticky Header (Unchanged):** Single `h-14` sticky bar with `club.name` (truncated) + green `Live` pill (shown **only** when `app.activeSnapshot?.session.clubId === clubId`) on the left, and the `h-11` `ID | EN` toggle on the right. Zero bottom navigation, zero Host lock/PIN chrome, zero payment/cost UI.
+- **2-Tab `SegmentedControl`:**
+  - Tab 1 (`alltime`): `lb.all_time` (`All-time` / `Sepanjang masa`) — unchanged.
+  - Tab 2 (`session`): **`lb.tab_session`** (`Session` / `Sesi`) — replaces `lb.this_session` on `ClubLeaderboardPage.svelte` only so the tab accurately covers both an active live session and recent ended sessions (`RankingPage.svelte` keeps `lb.this_session`).
+
+### 8.2 Recent Club Session Picker & Auto-Select Rules (Strict `clubId` Isolation)
+- **Data Sources (Zero Backend Changes):**
+  - Active session: `app.activeSnapshot?.session.clubId === clubId ? app.activeSnapshot : null`.
+  - Recent club sessions: `api.listSessions({ clubId, limit: 5 })`, strictly filtered client-side to `s.clubId === clubId`, deduplicated against the active session ID, and capped at **5 sessions** total.
+- **Auto-Select Priority:**
+  1. Active live session of `clubId` (if running) — always placed first in the list.
+  2. Otherwise, the most recent completed session of `clubId` (index `0` from `listSessions`).
+  3. On session change from `Select.svelte`, load `api.getSession(id)` (skip network fetch when selecting the already-in-memory active session) using a monotonic `sessionLoadSeq` guard to prevent stale races, and reset `expandedId = null`.
+- **Picker vs. Single-Session Header:**
+  - **≥ 2 sessions available:** Render `Select.svelte` (`size="sm"`, `class="w-full"`, `>=44px` trigger, `ariaLabel={t('lb.select_session')}`):
+    - Active session option: `label: session.title`, `meta: "${t('nav.live')} · ${formatDate(startedAt, i18n.locale)}"`.
+    - Completed session option: `label: session.title`, `meta: formatDate(startedAt, i18n.locale)`.
+  - **Exactly 1 session available:** Omit `Select.svelte`; show a compact metadata line (`session.title` truncated + `Live` pill if active, or `formatDate`) directly beside/above the Share Recap CTA.
+
+### 8.3 Session Tab Wireframe & Share Recap Entry Points (`375px`)
+
+```text
++----------------------------------------------------+
+| Dpro Badminton  [● Live]                 [ID | EN] |  <- h-14 sticky header (standalone)
++----------------------------------------------------+
+| [        All-time         |       Session        ] |  <- SegmentedControl (h-11)
+|                                                    |
+| [ Tuesday Night Mabar      Live · 16 Dec      v ]  |  <- Select.svelte (only when >=2 sessions)
+|                                                    |
+| Doubles · 16 Dec           [ (share) Share recap ] |  <- Meta left | Primary h-11 CTA right
+|                                                    |
+| +------------------------------------------------+ |
+| | #  Player               W   L    +/-           | |  <- Matches RankingPage.svelte widths
+| |------------------------------------------------| |     (zero overflow at 360px)
+| | 1  Raka Pratama         4   1    +24    [ (s) ]| |  <- Tap row: expand GP & PF–PA
+| | 2  Budi Santoso         3   2     +8    [ (s) ]| |     Tap [ (s) ]: 44x44px ShareRecapSheet
+| | 3  Hendro Wijaya        2   3     -6    [ (s) ]| |     (pre-selected to that player)
+| +------------------------------------------------+ |
++----------------------------------------------------+
+```
+
+- **Top-Level Share Recap CTA:**
+  - Shown whenever `selectedSnapshot` has at least 1 player with `gamesPlayed > 0` (`hasShareableRecap`).
+  - Uses `<Button variant="default" size="sm" class="h-11 shrink-0">` (`Share2` `16px` `strokeWidth={1.75}` + `t('recap.title')`) — primary Cobalt fill matching `HistoryDetailPage.svelte` so **Share recap** is the single clear primary action on this public page.
+  - Opens `ShareRecapSheet.svelte` with `snapshot={selectedSnapshot}` and `initialPlayerId` defaulting to the first player with `gamesPlayed > 0` (Rank `#1`; user can switch players inside the sheet).
+- **Per-Player Quick Share (Zero Overflow at `360–375px`):**
+  - Reuse the exact `RankingPage.svelte` column budget (`table` inside a single `Card`, `border-collapse text-sm`):
+    - **Standard:** `#` (`w-8 pl-3`), `Player` (`max-w-0 pr-2` with `truncate`), `W` (`w-9`), `L` (`w-9`), `GP` (`hidden w-11 min-[420px]:table-cell`), `+/-` (`w-12`), `Share` (`w-11 pr-1`). Fixed width `196px` → `≥132px` for `Player` at `360px`.
+    - **Americano:** `#` (`w-8 pl-3`), `Player` (`max-w-0 pr-2`), `Pts` (`w-12`), `+/-` (`w-12`), `W` (`w-10`), `Share` (`w-11 pr-1`). Fixed width `212px` → `≥116px` for `Player` at `360px`. Show `t('lb.americano_note')` in the meta row above the card.
+  - **Row Tap vs. Share Button:** Tapping the row toggles the existing inline detail (`GP: {gamesPlayed} · {pointsFor}–{pointsAgainst}`). Tapping the trailing `44×44px` icon button (`inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-primary`, `aria-label="{t('recap.title')} {row.displayName}"`, rendered only when `row.gamesPlayed > 0`) calls `e.stopPropagation()` and launches `ShareRecapSheet` pre-selected to `row.sessionPlayerId`.
+- **Share Sheet Integration:** Mount `<ShareRecapSheet open={shareSheetOpen} snapshot={selectedSnapshot} initialPlayerId={sharePlayerId} onClose={() => (shareSheetOpen = false)} />` directly inside `ClubLeaderboardPage.svelte`. All 4 styles (`Noir Volt`, `Blaze Heat`, `Aqua Glass`, `Score Card`), Poster & Transparent Overlay modes, and Web Share / PNG download work identically with zero PIN.
+
+### 8.4 Edge States & Strict Privacy Checklist
+| State | UI Behavior |
+| :--- | :--- |
+| **Loading club / session list** | Pulse skeleton (`h-11` picker bar + `h-44` table card) inside `<main>`. |
+| **Switching selected session** | Keep `Select.svelte` mounted & enabled; show `h-44` pulse skeleton in the table slot until `api.getSession` resolves. |
+| **Club not found (`!club`)** | Single `Card` (`p-6 text-center`) with `lb.club_not_found_title` + `lb.club_not_found_desc` (unchanged). |
+| **Club has 0 sessions (active & past)** | Single `Card` (`p-6 text-center`) with `lb.no_club_sessions` (`"No sessions yet for this club."`). Hide picker and Share CTA. |
+| **Selected session has 0 scored matches** | Keep session picker visible (so user can switch to a prior scored session); hide Share CTA and per-row share buttons; render single `Card` (`p-6 text-center space-y-1`) with `lb.empty` + muted `recap.empty`. |
+| **Strict Read-Only privacy** | Zero Host PIN controls, zero Cost Splitter / payment account links or fetches, zero cross-club session leakage (`session.clubId === clubId` enforced everywhere). |
+
+### 8.5 Bilingual Copy Dictionary (`en.json` & `id.json`)
+
+**Reused keys (no changes needed):** `lb.all_time`, `lb.rank`, `lb.player`, `lb.wins`, `lb.losses`, `lb.played`, `lb.diff`, `lb.points`, `lb.americano_note`, `lb.empty`, `lb.club_not_found_title`, `lb.club_not_found_desc`, `nav.live`, `format.doubles`, `format.singles`, `recap.title`, `recap.empty`, and all existing `recap.*` keys used inside `ShareRecapSheet.svelte`.
+
+**New keys to add (100% EN/ID parity, plain text, zero `{@html}`, zero emoji):**
+
+| Key | EN | ID |
+| :--- | :--- | :--- |
+| `lb.tab_session` | Session | Sesi |
+| `lb.select_session` | Select session | Pilih sesi |
+| `lb.no_club_sessions` | No sessions yet for this club. | Belum ada sesi untuk klub ini. |

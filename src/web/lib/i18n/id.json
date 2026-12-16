@@ -194,7 +194,9 @@
   "score.allow_override": "Izinkan total berbeda",
 
   "lb.this_session": "Sesi ini",
+  "lb.tab_session": "Sesi",
   "lb.all_time": "Sepanjang masa",
+  "lb.select_session": "Pilih sesi",
   "lb.rank": "#",
   "lb.player": "Pemain",
   "lb.wins": "M",
@@ -215,6 +217,7 @@
   "lb.club_not_found_title": "Klub tidak ditemukan",
   "lb.club_not_found_desc": "Tautan klasemen ini tidak valid atau klub sudah tidak ada.",
   "lb.no_club_session": "Belum ada sesi aktif untuk klub ini.",
+  "lb.no_club_sessions": "Belum ada sesi untuk klub ini.",
 
   "hist.sessions": "Sesi",
   "hist.ranking": "Peringkat total",

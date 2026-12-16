@@ -99,3 +99,41 @@ Non-blocking coverage notes:
 1. The UI max-20 state (disabled `Add` button + `cost.transfer_limit` helper) is implemented but not exercised by Playwright; only the API 21st-account rejection is automated.
 2. `fallbackCopyText` clearing on lock is verified by code review, but the clipboard-failure branch is not forced in the browser suite (Playwright grants clipboard permissions).
 3. The Add/Edit `Default for new sessions` switch is not toggled in browser E2E; default-account resolution and ordering are covered by API tests.
+
+---
+
+## Public Club Leaderboard Share Activity Recap QA Plan (`ZAY-63`, Option B)
+
+Verifies `ZAY-61`/`ZAY-62` on `ClubLeaderboardPage.svelte`: a zero-PIN public `/leaderboard/:clubId` page with the Session tab, a club-scoped session picker (live session + up to 5 recent sessions), and `ShareRecapSheet` entry points. Pure frontend change: `src/server/*`, `migrations/*`, and `src/shared/*` must stay untouched.
+
+### D. Acceptance Matrix (`tests/e2e-browser.test.ts` + independent Playwright probe)
+1. **Live Session & Share Entry Points (Read-Only):**
+   - No Host PIN: header shows `Live` only when `app.activeSnapshot.session.clubId === clubId`; Session tab auto-selects the live session and shows its scores.
+   - Top `Share recap` CTA (`h-11`) appears when `gamesPlayed > 0`; per-player `44x44px` Share button (`aria-label="Share recap {name}"`, `stopPropagation`) opens `ShareRecapSheet` pre-selected to that player.
+   - `ShareRecapSheet` renders Poster (opaque corners) and Transparent Overlay (alpha-0 corners) at `1080x1920`; zero `401`, zero `/api/payment-accounts` requests, zero payment-account DOM.
+2. **Club Isolation & Session Switching:**
+   - After the club's live session ends and another club is live, `/leaderboard/:clubA` shows no `Live` badge leak, auto-selects Club A's latest ended session, and the picker lists only Club A sessions (max 5, newest first, live first).
+   - Switching sessions updates leaderboard rows and the Share Recap snapshot (e.g. `1W–0L` inside the sheet); manual past selection is not overwritten by the 5s active-session poll.
+3. **Edge States:**
+   - 0 sessions: `lb.no_club_sessions`, no picker, no Share CTA.
+   - 0 scored matches: `lb.empty` + `recap.empty`, Share CTA and row share buttons hidden.
+   - Club not found: `lb.club_not_found_title` + `lb.club_not_found_desc`; zero overflow at 375px and 360px; zero console/page/CSP errors.
+4. **i18n & Hygiene:**
+   - `en.json`/`id.json` parity, exact 3 new keys (`lb.tab_session`, `lb.select_session`, `lb.no_club_sessions`), zero `{@html}`, zero emoji chrome, `RankingPage` keeps `lb.this_session`.
+
+### E. Final Verification Result (`ZAY-63`, 2026-12-16)
+
+Verdict: **PASS** — 0 blocking defects, 1 non-blocking test-coverage note.
+
+| Check | Command | Result |
+|---|---|---|
+| Unintended backend/DB/shared changes | `git diff --stat -- src/server migrations src/shared` | Empty (pure frontend feature) |
+| Types & Svelte a11y | `npm run typecheck` | `tsc` clean, `svelte-check` 0 errors / 0 warnings |
+| Production build | `npm run build` | Built in `3.41s`; PWA SW precache 11 entries (456.93 KiB) |
+| Full regression | `npm test` | 10/10 files, 67/67 tests passed in 38.25s |
+| New Option B 375px E2E (repeatability) | `npx vitest run tests/e2e-browser.test.ts -t "Option B"` x2 | 1/1 passed both runs (no flakiness) |
+| Independent Playwright edge probe | temp probe against `dist/server/entry-node.js` + SQLite | 22/22 checks passed |
+
+Independent probe confirmed: live auto-selection; picker capped at 5 and club-scoped; manual past selection survives a 6.5s polling cycle; ended-live session stops showing `Live` and stays displayed; 0-scored session hides all Share CTAs; top CTA 44px and row share buttons 44x44px; no overflow at 375/360px; 0-session and club-not-found states; zero 401, payment-account requests, console/page/CSP errors.
+
+Non-blocking note: the committed `ZAY-62` Playwright suite covers the main live/recent/isolation journey, but not the 0-session, 0-scored, club-not-found, 5-session cap, or manual-selection-vs-poll cases. Those pass in the independent probe above and are candidates for future suite hardening.

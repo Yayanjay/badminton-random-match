@@ -194,7 +194,9 @@
   "score.allow_override": "Allow different total",
 
   "lb.this_session": "This session",
+  "lb.tab_session": "Session",
   "lb.all_time": "All-time",
+  "lb.select_session": "Select session",
   "lb.rank": "#",
   "lb.player": "Player",
   "lb.wins": "W",
@@ -215,6 +217,7 @@
   "lb.club_not_found_title": "Club not found",
   "lb.club_not_found_desc": "This leaderboard link is invalid or the club no longer exists.",
   "lb.no_club_session": "No active session for this club.",
+  "lb.no_club_sessions": "No sessions yet for this club.",
 
   "hist.sessions": "Sessions",
   "hist.ranking": "All-time ranking",

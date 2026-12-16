@@ -1,14 +1,32 @@
 <script lang="ts">
+  import { Share2 } from 'lucide-svelte';
   import { api } from '$lib/api/client';
   import { i18n, t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
-  import { cn } from '$lib/utils';
-  import type { AllTimeLeaderboardEntry, ClubDto, SessionFormat } from '$shared/types';
+  import { cn, formatDate } from '$lib/utils';
+  import type {
+    AllTimeLeaderboardEntry,
+    ClubDto,
+    SessionFormat,
+    SessionListItemDto,
+    SessionSnapshotDto,
+  } from '$shared/types';
+  import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import SegmentedControl from '$lib/components/ui/SegmentedControl.svelte';
+  import Select from '$lib/components/ui/Select.svelte';
+  import ShareRecapSheet from '$lib/components/ShareRecapSheet.svelte';
 
   interface Props {
     clubId: string;
+  }
+
+  interface ClubSessionItem {
+    id: string;
+    title: string;
+    startedAt: string;
+    format: SessionFormat;
+    isLive: boolean;
   }
 
   let { clubId }: Props = $props();
@@ -22,15 +40,88 @@
   let allTimeRows = $state<AllTimeLeaderboardEntry[]>([]);
   let loadingAllTime = $state(true);
 
+  let recentSessions = $state<SessionListItemDto[]>([]);
+  let loadingSessionsList = $state(true);
+  let selectedSessionId = $state<string>('');
+  let selectedPastSnapshot = $state<SessionSnapshotDto | null>(null);
+  let loadingSession = $state(false);
+  let sessionLoadError = $state(false);
+
+  let shareSheetOpen = $state(false);
+  let sharePlayerId = $state<string | null>(null);
+
   let clubLoadSeq = 0;
   let statsLoadSeq = 0;
+  let sessionsListSeq = 0;
+  let sessionLoadSeq = 0;
 
   // Strict club isolation: never expose another club's active session
   const clubSession = $derived(
     app.activeSnapshot?.session.clubId === clubId ? app.activeSnapshot : null,
   );
+  const activeClubSessionId = $derived(clubSession?.session.id ?? null);
   const hasActiveClubSession = $derived(clubSession !== null);
-  const isAmericano = $derived(clubSession?.session.scheduleMode === 'americano');
+
+  // Unified recent club sessions list (max 5): live session first, then newest completed sessions
+  const clubSessions = $derived.by<ClubSessionItem[]>(() => {
+    const items: ClubSessionItem[] = [];
+    if (clubSession) {
+      items.push({
+        id: clubSession.session.id,
+        title: clubSession.session.title,
+        startedAt: clubSession.session.startedAt,
+        format: clubSession.session.format,
+        isLive: true,
+      });
+    }
+    for (const s of recentSessions) {
+      if (s.clubId !== clubId) continue;
+      if (clubSession && s.id === clubSession.session.id) continue;
+      items.push({
+        id: s.id,
+        title: s.title,
+        startedAt: s.startedAt,
+        format: s.format,
+        isLive: false,
+      });
+      if (items.length >= 5) break;
+    }
+    return items.slice(0, 5);
+  });
+
+  const selectedSessionItem = $derived(
+    clubSessions.find((s) => s.id === selectedSessionId) ?? null,
+  );
+
+  const sessionSelectOptions = $derived(
+    clubSessions.map((s) => ({
+      value: s.id,
+      label: s.title,
+      meta: s.isLive
+        ? `${t('nav.live')} · ${formatDate(s.startedAt, i18n.locale)}`
+        : formatDate(s.startedAt, i18n.locale),
+    })),
+  );
+
+  const displayedSnapshot = $derived.by<SessionSnapshotDto | null>(() => {
+    if (!selectedSessionId) return null;
+    if (clubSession && selectedSessionId === clubSession.session.id) {
+      return clubSession;
+    }
+    if (
+      selectedPastSnapshot &&
+      selectedPastSnapshot.session.id === selectedSessionId &&
+      selectedPastSnapshot.session.clubId === clubId
+    ) {
+      return selectedPastSnapshot;
+    }
+    return null;
+  });
+
+  const isAmericano = $derived(displayedSnapshot?.session.scheduleMode === 'americano');
+  const hasShareableRecap = $derived(
+    Boolean(displayedSnapshot?.leaderboard.some((r) => r.gamesPlayed > 0)),
+  );
 
   const headerTitle = $derived.by(() => {
     if (club) return club.name;
@@ -52,6 +143,49 @@
     } finally {
       if (seq === clubLoadSeq) {
         loadingClub = false;
+      }
+    }
+  }
+
+  async function loadClubSessions(targetClubId: string) {
+    const seq = ++sessionsListSeq;
+    loadingSessionsList = true;
+    try {
+      const res = await api.listSessions({ clubId: targetClubId, limit: 5 });
+      if (seq !== sessionsListSeq) return;
+      recentSessions = res.sessions.filter((s) => s.clubId === targetClubId);
+    } catch (err) {
+      if (seq !== sessionsListSeq) return;
+      recentSessions = [];
+      app.handleError(err);
+    } finally {
+      if (seq === sessionsListSeq) {
+        loadingSessionsList = false;
+      }
+    }
+  }
+
+  async function loadPastSession(targetSessionId: string, targetClubId: string) {
+    const seq = ++sessionLoadSeq;
+    loadingSession = true;
+    sessionLoadError = false;
+    try {
+      const res = await api.getSession(targetSessionId);
+      if (seq !== sessionLoadSeq) return;
+      if (res.data && res.data.session.clubId === targetClubId) {
+        selectedPastSnapshot = res.data;
+      } else {
+        selectedPastSnapshot = null;
+        sessionLoadError = true;
+      }
+    } catch (err) {
+      if (seq !== sessionLoadSeq) return;
+      selectedPastSnapshot = null;
+      sessionLoadError = true;
+      app.handleError(err);
+    } finally {
+      if (seq === sessionLoadSeq) {
+        loadingSession = false;
       }
     }
   }
@@ -84,11 +218,59 @@
     }
   }
 
-  // Load club metadata whenever clubId changes
+  // Reset per-club state and load club metadata + recent sessions whenever clubId changes
   $effect(() => {
     const currentClubId = clubId;
     expandedId = null;
+    selectedSessionId = '';
+    selectedPastSnapshot = null;
+    recentSessions = [];
+    shareSheetOpen = false;
+    sharePlayerId = null;
+    sessionLoadSeq += 1;
+    loadingSession = false;
+    sessionLoadError = false;
     void loadClubMetadata(currentClubId);
+    void loadClubSessions(currentClubId);
+  });
+
+  // Auto-select priority: live session first, else newest completed session.
+  // Never overwrite a valid manual selection when app.activeSnapshot refreshes in the background.
+  $effect(() => {
+    const items = clubSessions;
+    if (items.length === 0) {
+      if (selectedSessionId !== '') {
+        selectedSessionId = '';
+      }
+      return;
+    }
+    if (!selectedSessionId || !items.some((s) => s.id === selectedSessionId)) {
+      selectedSessionId = items[0]!.id;
+    }
+  });
+
+  // Load selected past session snapshot (skip network fetch when viewing the active live session)
+  $effect(() => {
+    const currentClubId = clubId;
+    const currentId = selectedSessionId;
+    const activeId = activeClubSessionId;
+
+    if (!currentId) {
+      sessionLoadSeq += 1;
+      loadingSession = false;
+      sessionLoadError = false;
+      selectedPastSnapshot = null;
+      return;
+    }
+
+    if (activeId && currentId === activeId) {
+      sessionLoadSeq += 1;
+      loadingSession = false;
+      sessionLoadError = false;
+      return;
+    }
+
+    void loadPastSession(currentId, currentClubId);
   });
 
   // Load All-Time leaderboard when clubId or formatFilter changes
@@ -125,6 +307,19 @@
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   });
+
+  function handleSessionChange(nextId: string) {
+    selectedSessionId = nextId;
+    expandedId = null;
+  }
+
+  function openShareRecap(playerId?: string) {
+    sharePlayerId =
+      playerId ??
+      displayedSnapshot?.leaderboard.find((r) => r.gamesPlayed > 0)?.sessionPlayerId ??
+      null;
+    shareSheetOpen = true;
+  }
 
   function formatDiff(diff: number): string {
     if (diff > 0) return `+${diff}`;
@@ -200,7 +395,7 @@
         value={tab}
         options={[
           { value: 'alltime', label: t('lb.all_time') },
-          { value: 'session', label: t('lb.this_session') },
+          { value: 'session', label: t('lb.tab_session') },
         ]}
         onchange={(v) => (tab = v as 'alltime' | 'session')}
       />
@@ -293,115 +488,232 @@
           </div>
         </div>
       {:else}
-        <!-- THIS SESSION (LIVE) — strictly isolated to this clubId -->
-        {#if !clubSession}
+        <!-- SESSION TAB — strictly isolated to this clubId (live or up to 5 recent sessions) -->
+        {#if loadingSessionsList && clubSessions.length === 0}
+          <div class="space-y-3">
+            <div class="h-11 animate-pulse rounded-md bg-muted"></div>
+            <div class="h-44 animate-pulse rounded-lg bg-muted"></div>
+          </div>
+        {:else if clubSessions.length === 0}
           <Card class="p-6 text-center">
-            <p class="text-sm text-muted-foreground">{t('lb.no_club_session')}</p>
-          </Card>
-        {:else if clubSession.leaderboard.length === 0 || clubSession.leaderboard.every((r) => r.gamesPlayed === 0)}
-          <Card class="p-6 text-center">
-            <p class="text-sm text-muted-foreground">{t('lb.empty')}</p>
+            <p class="text-sm text-muted-foreground">{t('lb.no_club_sessions')}</p>
           </Card>
         {:else}
-          {#if isAmericano}
-            <p class="text-xs font-medium text-muted-foreground">{t('lb.americano_note')}</p>
-          {/if}
+          <div class="space-y-3">
+            {#if clubSessions.length >= 2}
+              <Select
+                size="sm"
+                class="w-full"
+                ariaLabel={t('lb.select_session')}
+                value={selectedSessionId}
+                options={sessionSelectOptions}
+                onchange={handleSessionChange}
+              />
+            {/if}
 
-          <Card class="overflow-hidden">
-            <table class="w-full border-collapse text-sm">
-              <thead>
-                <tr class="border-b border-border bg-muted text-xs font-semibold text-muted-foreground">
-                  <th class="w-10 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
-                  <th class="py-2.5 text-left">{t('lb.player')}</th>
-                  {#if isAmericano}
-                    <th class="w-14 py-2.5 text-right">{t('lb.points')}</th>
-                    <th class="w-14 py-2.5 text-right">{t('lb.diff')}</th>
-                    <th class="w-12 py-2.5 pr-3 text-right">{t('lb.wins')}</th>
-                  {:else}
-                    <th class="w-11 py-2.5 text-right">{t('lb.wins')}</th>
-                    <th class="w-11 py-2.5 text-right">{t('lb.losses')}</th>
-                    <th class="hidden w-12 py-2.5 text-right min-[380px]:table-cell">
-                      {t('lb.played')}
-                    </th>
-                    <th class="w-14 py-2.5 pr-3 text-right">{t('lb.diff')}</th>
-                  {/if}
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-border">
-                {#each clubSession.leaderboard as row, idx (row.sessionPlayerId)}
-                  <tr
-                    class="min-h-[52px] cursor-pointer hover:bg-muted/40"
-                    onclick={() =>
-                      (expandedId =
-                        expandedId === row.sessionPlayerId ? null : row.sessionPlayerId)}
-                  >
-                    <td
-                      class={cn(
-                        'py-3.5 pl-3 font-bold tabular-nums',
-                        idx === 0 ? 'text-primary' : 'text-muted-foreground',
-                      )}
+            {#if sessionLoadError}
+              <Card class="p-6 text-center">
+                <p class="text-sm text-muted-foreground">{t('err.generic')}</p>
+              </Card>
+            {:else if loadingSession || !displayedSnapshot}
+              {#if clubSessions.length === 1 && selectedSessionItem}
+                <div class="flex min-w-0 items-center gap-2">
+                  <p class="truncate text-sm font-semibold text-foreground">
+                    {selectedSessionItem.title}
+                  </p>
+                  {#if selectedSessionItem.isLive}
+                    <span
+                      class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-xs font-semibold text-success-foreground"
                     >
-                      {idx + 1}
-                    </td>
-                    <td class="py-3.5 pr-2 font-semibold text-foreground">
-                      <div class="truncate">{row.displayName}</div>
-                      {#if expandedId === row.sessionPlayerId}
-                        <div class="mt-0.5 text-xs font-normal text-muted-foreground">
-                          {t('lb.played')}: {row.gamesPlayed} · {row.pointsFor}–{row.pointsAgainst}
-                        </div>
+                      <span class="h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true"></span>
+                      <span>{t('nav.live')}</span>
+                    </span>
+                  {:else}
+                    <span class="shrink-0 text-xs text-muted-foreground">
+                      {formatDate(selectedSessionItem.startedAt, i18n.locale)}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
+              <div class="h-44 animate-pulse rounded-lg bg-muted"></div>
+            {:else}
+              <div class="flex items-center justify-between gap-2">
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  {#if clubSessions.length === 1}
+                    <div class="flex min-w-0 items-center gap-2">
+                      <p class="truncate text-sm font-semibold text-foreground">
+                        {displayedSnapshot.session.title}
+                      </p>
+                      {#if selectedSessionItem?.isLive}
+                        <span
+                          class="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-success-border bg-success-soft px-2 py-0.5 text-xs font-semibold text-success-foreground"
+                        >
+                          <span class="h-1.5 w-1.5 rounded-full bg-success" aria-hidden="true"></span>
+                          <span>{t('nav.live')}</span>
+                        </span>
                       {/if}
-                    </td>
-                    {#if isAmericano}
-                      <td class="py-3.5 text-right font-bold text-primary tabular-nums">
-                        {row.americanoPoints}
-                      </td>
-                      <td
-                        class={cn(
-                          'py-3.5 text-right font-semibold tabular-nums',
-                          row.pointDiff > 0
-                            ? 'text-success'
-                            : row.pointDiff < 0
-                              ? 'text-destructive'
-                              : 'text-muted-foreground',
-                        )}
-                      >
-                        {formatDiff(row.pointDiff)}
-                      </td>
-                      <td class="py-3.5 pr-3 text-right text-muted-foreground tabular-nums">
-                        {row.wins}
-                      </td>
-                    {:else}
-                      <td class="py-3.5 text-right font-semibold text-foreground tabular-nums">
-                        {row.wins}
-                      </td>
-                      <td class="py-3.5 text-right text-muted-foreground tabular-nums">
-                        {row.losses}
-                      </td>
-                      <td
-                        class="hidden py-3.5 text-right text-muted-foreground tabular-nums min-[380px]:table-cell"
-                      >
-                        {row.gamesPlayed}
-                      </td>
-                      <td
-                        class={cn(
-                          'py-3.5 pr-3 text-right font-semibold tabular-nums',
-                          row.pointDiff > 0
-                            ? 'text-success'
-                            : row.pointDiff < 0
-                              ? 'text-destructive'
-                              : 'text-muted-foreground',
-                        )}
-                      >
-                        {formatDiff(row.pointDiff)}
-                      </td>
-                    {/if}
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </Card>
+                    </div>
+                    <p class="truncate text-xs text-muted-foreground">
+                      {t(`format.${displayedSnapshot.session.format}`)} · {formatDate(
+                        displayedSnapshot.session.startedAt,
+                        i18n.locale,
+                      )}
+                    </p>
+                  {:else}
+                    <p class="truncate text-xs font-medium text-muted-foreground">
+                      {t(`format.${displayedSnapshot.session.format}`)} · {formatDate(
+                        displayedSnapshot.session.startedAt,
+                        i18n.locale,
+                      )}
+                    </p>
+                  {/if}
+                  {#if isAmericano}
+                    <p class="text-xs font-medium text-muted-foreground">{t('lb.americano_note')}</p>
+                  {/if}
+                </div>
+                {#if hasShareableRecap}
+                  <Button
+                    variant="default"
+                    size="sm"
+                    class="h-11 shrink-0"
+                    onclick={() => openShareRecap()}
+                  >
+                    <Share2 size={16} strokeWidth={1.75} />
+                    <span>{t('recap.title')}</span>
+                  </Button>
+                {/if}
+              </div>
+
+              {#if !hasShareableRecap}
+                <Card class="space-y-1 p-6 text-center">
+                  <p class="text-sm font-medium text-foreground">{t('lb.empty')}</p>
+                  <p class="text-xs text-muted-foreground">{t('recap.empty')}</p>
+                </Card>
+              {:else}
+                <Card class="overflow-hidden">
+                  <table class="w-full border-collapse text-sm">
+                    <thead>
+                      <tr class="border-b border-border bg-muted text-xs font-semibold text-muted-foreground">
+                        <th class="w-8 py-2.5 pl-3 text-left">{t('lb.rank')}</th>
+                        <th class="py-2.5 text-left">{t('lb.player')}</th>
+                        {#if isAmericano}
+                          <th class="w-12 py-2.5 text-right">{t('lb.points')}</th>
+                          <th class="w-12 py-2.5 text-right">{t('lb.diff')}</th>
+                          <th class="w-10 py-2.5 text-right">{t('lb.wins')}</th>
+                        {:else}
+                          <th class="w-9 py-2.5 text-right">{t('lb.wins')}</th>
+                          <th class="w-9 py-2.5 text-right">{t('lb.losses')}</th>
+                          <th class="hidden w-11 py-2.5 text-right min-[420px]:table-cell">
+                            {t('lb.played')}
+                          </th>
+                          <th class="w-12 py-2.5 text-right">{t('lb.diff')}</th>
+                        {/if}
+                        <th class="w-11 py-2.5 pr-1 text-right">
+                          <span class="sr-only">{t('recap.title')}</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-border">
+                      {#each displayedSnapshot.leaderboard as row, idx (row.sessionPlayerId)}
+                        <tr
+                          class="min-h-[52px] cursor-pointer hover:bg-muted/40"
+                          onclick={() =>
+                            (expandedId =
+                              expandedId === row.sessionPlayerId ? null : row.sessionPlayerId)}
+                        >
+                          <td
+                            class={cn(
+                              'py-3.5 pl-3 font-bold tabular-nums',
+                              idx === 0 ? 'text-primary' : 'text-muted-foreground',
+                            )}
+                          >
+                            {idx + 1}
+                          </td>
+                          <td class="max-w-0 py-3.5 pr-2 font-semibold text-foreground">
+                            <div class="truncate">{row.displayName}</div>
+                            {#if expandedId === row.sessionPlayerId}
+                              <div class="mt-0.5 text-xs font-normal text-muted-foreground">
+                                {t('lb.played')}: {row.gamesPlayed} · {row.pointsFor}–{row.pointsAgainst}
+                              </div>
+                            {/if}
+                          </td>
+                          {#if isAmericano}
+                            <td class="py-3.5 text-right font-bold text-primary tabular-nums">
+                              {row.americanoPoints}
+                            </td>
+                            <td
+                              class={cn(
+                                'py-3.5 text-right font-semibold tabular-nums',
+                                row.pointDiff > 0
+                                  ? 'text-success'
+                                  : row.pointDiff < 0
+                                    ? 'text-destructive'
+                                    : 'text-muted-foreground',
+                              )}
+                            >
+                              {formatDiff(row.pointDiff)}
+                            </td>
+                            <td class="py-3.5 text-right text-muted-foreground tabular-nums">
+                              {row.wins}
+                            </td>
+                          {:else}
+                            <td class="py-3.5 text-right font-semibold text-foreground tabular-nums">
+                              {row.wins}
+                            </td>
+                            <td class="py-3.5 text-right text-muted-foreground tabular-nums">
+                              {row.losses}
+                            </td>
+                            <td
+                              class="hidden py-3.5 text-right text-muted-foreground tabular-nums min-[420px]:table-cell"
+                            >
+                              {row.gamesPlayed}
+                            </td>
+                            <td
+                              class={cn(
+                                'py-3.5 text-right font-semibold tabular-nums',
+                                row.pointDiff > 0
+                                  ? 'text-success'
+                                  : row.pointDiff < 0
+                                    ? 'text-destructive'
+                                    : 'text-muted-foreground',
+                              )}
+                            >
+                              {formatDiff(row.pointDiff)}
+                            </td>
+                          {/if}
+                          <td class="py-1.5 pr-1 text-right">
+                            {#if row.gamesPlayed > 0}
+                              <button
+                                type="button"
+                                aria-label={`${t('recap.title')} ${row.displayName}`}
+                                title={t('recap.title')}
+                                class="inline-flex h-11 w-11 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-primary"
+                                onclick={(e) => {
+                                  e.stopPropagation();
+                                  openShareRecap(row.sessionPlayerId);
+                                }}
+                              >
+                                <Share2 size={16} strokeWidth={1.75} />
+                              </button>
+                            {/if}
+                          </td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </Card>
+              {/if}
+            {/if}
+          </div>
         {/if}
       {/if}
     </div>
   {/if}
 </main>
+
+<ShareRecapSheet
+  open={shareSheetOpen}
+  snapshot={displayedSnapshot}
+  initialPlayerId={sharePlayerId}
+  onClose={() => (shareSheetOpen = false)}
+/>
