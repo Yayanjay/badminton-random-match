@@ -3,10 +3,12 @@ import type {
   BackupEnvelopeV1,
   BackupExpenseParticipantRow,
   BackupMatchRow,
+  BackupPaymentAccountRow,
   BackupPlayerRow,
   BackupRoundBenchRow,
   BackupRoundRow,
   BackupSessionExpenseRow,
+  BackupSessionPaymentAccountRow,
   BackupSessionPlayerRow,
   BackupSessionRow,
 } from '../../shared/types.js';
@@ -22,6 +24,8 @@ export interface BackupImportCounts {
   roundBenches: number;
   sessionExpenses: number;
   expenseParticipants: number;
+  paymentAccounts: number;
+  sessionPaymentAccounts: number;
 }
 
 export class BackupRepository {
@@ -38,6 +42,8 @@ export class BackupRepository {
       roundBenches,
       sessionExpenses,
       expenseParticipants,
+      paymentAccounts,
+      sessionPaymentAccounts,
     ] = await Promise.all([
       this.db.query<BackupClubRow>(
         'SELECT id, name, default_currency, created_at, updated_at FROM clubs ORDER BY created_at ASC, id ASC',
@@ -49,6 +55,7 @@ export class BackupRepository {
         `SELECT id, club_id, title, status, format, gender_rule, schedule_mode,
                 court_count, target_score, total_rounds,
                 skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
+                payment_accounts_customized,
                 started_at, ended_at, created_at, updated_at
          FROM sessions ORDER BY created_at ASC, id ASC`,
       ),
@@ -78,6 +85,15 @@ export class BackupRepository {
         `SELECT expense_id, session_player_id, is_exempt, is_paid, updated_at
          FROM expense_participants ORDER BY expense_id ASC, session_player_id ASC`,
       ),
+      this.db.query<BackupPaymentAccountRow>(
+        `SELECT id, account_type, provider_name, account_number, account_holder,
+                notes, is_default, sort_order, created_at, updated_at
+         FROM payment_accounts ORDER BY sort_order ASC, created_at ASC, id ASC`,
+      ),
+      this.db.query<BackupSessionPaymentAccountRow>(
+        `SELECT session_id, payment_account_id, sort_order, created_at
+         FROM session_payment_accounts ORDER BY session_id ASC, sort_order ASC, payment_account_id ASC`,
+      ),
     ]);
 
     return {
@@ -94,15 +110,21 @@ export class BackupRepository {
         roundBenches,
         sessionExpenses,
         expenseParticipants,
+        paymentAccounts,
+        sessionPaymentAccounts,
       },
     };
   }
 
   async importBackupAtomic(envelope: BackupEnvelopeV1): Promise<BackupImportCounts> {
     const { data } = envelope;
+    const paymentAccounts = data.paymentAccounts ?? [];
+    const sessionPaymentAccounts = data.sessionPaymentAccounts ?? [];
 
     // Reverse FK order for clean full replacement inside a single atomic transaction
     const statements: SqlStatement[] = [
+      { sql: 'DELETE FROM session_payment_accounts' },
+      { sql: 'DELETE FROM payment_accounts' },
       { sql: 'DELETE FROM expense_participants' },
       { sql: 'DELETE FROM session_expenses' },
       { sql: 'DELETE FROM round_benches' },
@@ -146,8 +168,9 @@ export class BackupRepository {
                 id, club_id, title, status, format, gender_rule, schedule_mode,
                 court_count, target_score, total_rounds,
                 skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
+                payment_accounts_customized,
                 started_at, ended_at, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           s.id,
           s.club_id,
@@ -163,6 +186,7 @@ export class BackupRepository {
           s.avoid_repeats,
           s.fair_bench_rotation,
           s.per_court_queue ?? 0,
+          s.payment_accounts_customized ?? 0,
           s.started_at,
           s.ended_at,
           s.created_at,
@@ -276,6 +300,36 @@ export class BackupRepository {
       });
     }
 
+    for (const pa of paymentAccounts) {
+      statements.push({
+        sql: `INSERT INTO payment_accounts (
+                id, account_type, provider_name, account_number, account_holder,
+                notes, is_default, sort_order, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        params: [
+          pa.id,
+          pa.account_type,
+          pa.provider_name,
+          pa.account_number,
+          pa.account_holder,
+          pa.notes,
+          pa.is_default,
+          pa.sort_order,
+          pa.created_at,
+          pa.updated_at,
+        ],
+      });
+    }
+
+    for (const spa of sessionPaymentAccounts) {
+      statements.push({
+        sql: `INSERT INTO session_payment_accounts (
+                session_id, payment_account_id, sort_order, created_at
+              ) VALUES (?, ?, ?, ?)`,
+        params: [spa.session_id, spa.payment_account_id, spa.sort_order, spa.created_at],
+      });
+    }
+
     await this.db.batch(statements);
 
     return {
@@ -288,6 +342,8 @@ export class BackupRepository {
       roundBenches: data.roundBenches.length,
       sessionExpenses: data.sessionExpenses.length,
       expenseParticipants: data.expenseParticipants.length,
+      paymentAccounts: paymentAccounts.length,
+      sessionPaymentAccounts: sessionPaymentAccounts.length,
     };
   }
 }

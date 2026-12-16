@@ -37,3 +37,65 @@ Run against both entries: `entry-node.ts` (Docker/SQLite) in CI; Cloudflare via 
 - Test server boots on a random port with `HOST_PIN=test-pin` and a throwaway DB per test file.
 - Seed data via the public API/import endpoint, not direct SQL, so tests stay use-shaped.
 - Blocked until the backend (ZAY-28..31) and frontend shell (ZAY-32) exist; scaffolding can start now.
+
+---
+
+## Host-Only Multiple Payment Accounts QA Plan (`ZAY-59`)
+
+Verifies the Bank / E-Wallet payment accounts & Cost Splitter Copy Summary feature (`ZAY-54`–`ZAY-58`) across backend APIs, privacy boundaries, Backup v1, SQLite/D1 parity, and 375px mobile Playwright E2E.
+
+### A. Backend & Privacy Matrix (`tests/payment-accounts.test.ts` + `tests/adapter-parity.test.ts`)
+1. **Zero-Leak Public Boundary:**
+   - `GET /api/sessions/:id`, `GET /api/sessions/active`, and `GET /api/sessions/:id/expense` MUST return zero payment account numbers, holder names, notes, or `paymentAccountsCustomized` / `selectedAccountIds` fields.
+2. **All 6 Host-Only Endpoints (`401` / `503` + `Cache-Control: no-store`):**
+   - `GET /api/payment-accounts`, `POST /api/payment-accounts`, `PATCH /api/payment-accounts/:accountId`, `DELETE /api/payment-accounts/:accountId`, `GET /api/sessions/:id/expense/payment-accounts`, `PUT /api/sessions/:id/expense/payment-accounts`.
+   - Unauthenticated requests return `401 UNAUTHORIZED` with `Cache-Control: no-store`.
+   - Unset or `< 4`-char `HOST_PIN` fails closed with `503 HOST_PIN_NOT_CONFIGURED` and `Cache-Control: no-store`.
+   - Authenticated Host responses emit `Cache-Control: no-store`.
+3. **Validation & Max-20 Cap:**
+   - Enforces max `20` saved accounts (`400 VALIDATION_ERROR` on the 21st `POST`).
+   - Rejects `\r`, `\n`, and control characters in `providerName`, `accountNumber`, `accountHolder`, and `notes`.
+   - Enforces `accountNumber` charset `/^[A-Za-z0-9\s\-+().]+$/` and server-side length limits (`providerName` 1–40, `accountNumber` 1–40, `accountHolder` 1–80, `notes` <= 120).
+4. **Default Fallback vs. Explicit `accountIds: []` Override:**
+   - Uncustomized session (`payment_accounts_customized = 0`) resolves `isDefault = true` accounts ordered by `sort_order ASC, created_at ASC` with `usesDefaultFallback: true`.
+   - `PUT` with `{ accountIds: [...] }` sets `payment_accounts_customized = 1` and preserves custom order (`usesDefaultFallback: false`).
+   - `PUT` with `{ accountIds: [] }` persists `payment_accounts_customized = 1` and resolves `selectedAccounts: []` (`usesDefaultFallback: false`) without falling back to defaults.
+5. **Backup v1 Round-Trip & Legacy Compatibility:**
+   - `GET /api/backup/export` (behind `hostGuard` + `no-store`) includes `paymentAccounts`, `sessionPaymentAccounts`, and `sessions[].payment_accounts_customized`.
+   - `POST /api/backup/import` restores atomically via `db.batch()`, accepts legacy v1 backups omitting payment account fields, and rejects malformed payloads without mutating existing DB state.
+6. **SQLite WAL vs. D1 Migration & Cascade Parity:**
+   - `migrations/0003_payment_accounts.sql` applies cleanly and idempotently on both `BetterSqliteAdapter` (WAL) and `D1Adapter`.
+   - Deleting a `payment_account` or `session` cascades cleanly to `session_payment_accounts` (`ON DELETE CASCADE`).
+7. **Backend Edge Cases:**
+   - Deleting an account that is actively selected on a session removes its join row without breaking `GET /api/sessions/:id/expense/payment-accounts`.
+   - Host re-lock (`POST /api/auth/lock`) clears the `brm_host` cookie; the next app request to all 6 endpoints returns `401`. Per `docs/ARCHITECTURE.md` the cookie is stateless HMAC with a 12h TTL, so replaying a previously captured cookie value stays valid until it expires. This is the documented design, not a privilege escalation through the UI.
+
+### B. Frontend 375px Mobile E2E Matrix (`ZAY-57` -> `CostSplitterPage.svelte` & `tests/e2e-browser.test.ts`)
+1. **Read-Only Visitor Isolation:**
+   - Zero transfer accounts UI/teaser rendered (`!app.isHost`), zero `401` network calls to `/api/payment-accounts*`, and `Copy Summary` omits all transfer lines.
+2. **Host Unlock & Multi-Account Management:**
+   - Unlock with `HOST_PIN` -> add multiple accounts (e.g., `BCA` Bank + `GoPay` E-Wallet) -> toggle per-session selection (including explicit 0-selected and re-selecting) -> edit & delete an account -> reload page and verify persistence.
+3. **Bilingual Copy Summary (`ID` & `EN`):**
+   - Formatted `Transfer ke:` (ID) / `Transfer to:` (EN) block appears only when `app.isHost && selectedAccounts.length > 0`, preserves selected order, and omits blank notes.
+4. **Host Re-Lock Hygiene & Mobile Layout:**
+   - Locking Host (`POST /api/auth/lock`) clears all in-memory account state and removes transfer UI from DOM immediately.
+   - Zero horizontal overflow at `375px` (`360px`–`375px`), `>= 44×44px` touch targets, zero `{@html}`, and zero console/CSP errors.
+
+### C. Final Verification Result (`ZAY-59`, 2026-12-16)
+
+Verdict: **PASS** — 0 blocking defects, 3 non-blocking coverage notes.
+
+| Check | Command | Result |
+|---|---|---|
+| Types & Svelte a11y | `npm run typecheck` | `tsc` clean, `svelte-check` 0 errors / 0 warnings |
+| Production build | `npm run build` | Built in `2.81s`; PWA SW precache 11 entries (450.76 KiB) |
+| Full regression | `npm test` | 10/10 files, 66/66 tests passed in 39.02s |
+| New 375px payment E2E (repeatability) | `npx vitest run tests/e2e-browser.test.ts -t "Payment Accounts"` x2 | 2/2 passed both runs (no flakiness) |
+| Independent live API probe (23 checks) | temp Node probe against `dist/server/entry-node.js` + SQLite | 23/23 passed |
+
+Live probe confirmed: no payment-account fields or PII in public `GET /api/sessions/:id`, `/api/sessions/active`, `/api/sessions/:id/expense`; `401` + `Cache-Control: no-store` without Host cookie; default fallback order; explicit `[]` override persisted; 20th account accepted / 21st rejected `400 VALIDATION_ERROR`; CRLF rejected; deleting a selected account leaves the remaining selection consistent; Backup export carries `data.paymentAccounts` + `data.sessionPaymentAccounts` with `no-store`; after lock, requests without the cookie get `401`.
+
+Non-blocking coverage notes:
+1. The UI max-20 state (disabled `Add` button + `cost.transfer_limit` helper) is implemented but not exercised by Playwright; only the API 21st-account rejection is automated.
+2. `fallbackCopyText` clearing on lock is verified by code review, but the clipboard-failure branch is not forced in the browser suite (Playwright grants clipboard permissions).
+3. The Add/Edit `Default for new sessions` switch is not toggled in browser E2E; default-account resolution and ordering are covered by API tests.

@@ -625,3 +625,169 @@ A **100% client-side, zero-PIN** personal session recap card generator accessibl
 | `recap.vibe.point_hunter_sub` | Every rally racked up points. | Tiap reli selalu panen poin. |
 | `recap.vibe.cardio_enjoyer` | Cardio Enjoyer | Cari Keringat |
 | `recap.vibe.cardio_enjoyer_sub` | Score is temporary, sweat is forever. | Skor cuma angka, keringat yang utama. |
+
+
+---
+
+## 7. Host-Only Multiple Payment Accounts for Cost Splitter (`ZAY-55`)
+
+Mobile-first (`360–375px`) reusable **Bank & E-Wallet** account manager and per-session selector inside `CostSplitterPage.svelte`, aligned 1:1 with `docs/ARCHITECTURE.md` Section 13 (`PaymentAccountDto`, `SessionPaymentAccountsResponse`, `paymentAccountsCustomized`, max `20` accounts).
+
+### 7.1 Strict Host-Only Privacy & Placement Rules
+- **Fail-Closed UI Boundary (`app.isHost === false`):**
+  - When the viewer is Read-Only (`!app.isHost`), the entire **Transfer accounts** section is **not rendered at all** (zero DOM nodes, zero locked teaser banner, zero account numbers or holder names fetched or stored).
+  - On Host lock (`POST /api/auth/lock`), immediately clear `allAccounts`, `selectedAccountIds`, and `selectedAccounts` from client state.
+  - `buildSummaryText()` appends transfer details **only** when `app.isHost && selectedAccounts.length > 0`; Read-Only Copy Summary omits transfer details completely with no trailing blank lines.
+- **Page Placement (`CostSplitterPage.svelte`):**
+  - Render directly **between** the Participants Payment List (`cost.payments`) and the full-width **`Copy Summary`** CTA (`cost.copy`).
+  - Natural courtside flow: `Total` → `Breakdown` → `Participants` → `Transfer accounts (Host only)` → `Copy Summary`.
+- **Anti-Slop Discipline:** Use a single `Card` with `divide-y divide-border` (matching the Participants list above it), zero nested cards, zero Unicode emoji chrome (use Lucide icons: `Landmark`, `Wallet`, `Plus`, `Check`, `MoreVertical`, `Pencil`, `Trash2`), and `>=44×44px` touch targets on every interactive control.
+
+### 7.2 Per-Session Checklist & Account Row Layout (`375px` Mobile-First)
+
+```text
++----------------------------------------------------+
+| Transfer accounts                      [ + Add ]   |  <- h-11 outline button (disabled at 20/20)
+| 2 of 3 included in Copy Summary                    |  <- text-xs text-muted-foreground
++----------------------------------------------------+
+| [✓]  BCA  [Bank] [Default]                   [⋮]   |  <- 44x44 checkbox left | 44x44 ActionMenu right
+|      1234567890                                    |     tabular-nums break-all
+|      a.n. Budi Santoso · Bebas admin BI-FAST       |     text-xs text-muted-foreground truncate
+|----------------------------------------------------|
+| [✓]  GoPay  [E-Wallet] [Default]             [⋮]   |
+|      0812-3456-7890                                |
+|      a.n. Budi Santoso                             |
+|----------------------------------------------------|
+| [ ]  Mandiri  [Bank]                         [⋮]   |
+|      1370009876543                                 |
+|      a.n. Hendro Wijaya                            |
++----------------------------------------------------+
+| [  Copy Summary (full-width primary button)      ] |
++----------------------------------------------------+
+```
+
+- **Header Row (`flex items-center justify-between gap-2`):**
+  - Left: `h2` (`text-base font-semibold text-foreground`) + live count subtitle (`"{selected} of {total} included"`).
+  - Right: `Button variant="outline" size="sm" class="min-h-[44px]"` (`Plus` `16px` + `Add`). When `allAccounts.length >= 20`, set `disabled` and display muted helper `"Account limit reached (20/20)."` below the header.
+- **Empty State (`allAccounts.length === 0`):**
+  - Single `Card` (`p-5 text-center space-y-3`): subtle `Landmark` icon (`20px`, `text-muted-foreground`), 1-line copy (`"Save bank or e-wallet accounts to include them in Copy Summary."`), and `Button variant="outline" class="min-h-[44px]"` (`+ Add account`).
+- **Account Row Anatomy (`min-h-[68px] flex items-center gap-3 px-4 py-3`):**
+  - **Checkbox Trigger (Left):** `button[role="checkbox"]` (`h-11 w-11 -ml-2 flex items-center justify-center shrink-0`, `aria-checked={isSelected}`, `aria-label` naming provider & number). Visual box inside: `22×22px rounded-md` (`bg-primary border-primary text-white` with `Check` `14px` when checked; `border-2 border-input bg-card` when unchecked).
+  - **1-Tap Auto-Save:** Tapping a checkbox immediately persists the updated ordered `accountIds` via `PUT /api/sessions/:id/expense/payment-accounts` (busy-guarded; zero separate Save button needed).
+  - **Account Details (Center, `min-w-0 flex-1`):**
+    1. `providerName` (`text-sm font-bold text-foreground`) + `Badge variant="secondary"` (`Bank` / `E-Wallet`, `text-[11px]`) + optional `Badge variant="outline"` (`Default`, shown only when `isDefault === true`).
+    2. `accountNumber` (`mt-0.5 text-sm font-semibold text-foreground tabular-nums tracking-tight break-all`).
+    3. Holder + optional note (`text-xs text-muted-foreground truncate`): `a.n. {accountHolder}` (ID) / `{accountHolder}` (EN), suffixed with ` · {notes}` when `notes.trim()` is non-empty.
+  - **Row Actions (Right, `shrink-0`):** Existing `ActionMenu` (`44×44px` `MoreVertical` trigger, `aria-label`) with 2 actions:
+    - `Edit` (`Pencil` `15px`) → opens Add/Edit `Sheet` prefilled with the account.
+    - `Delete` (`Trash2` `15px`, `destructive`) → opens Delete confirmation `Sheet`.
+- **Zero-Selected & Default-Fallback States (Footer Strip inside `Card`, `px-4 py-2.5 bg-muted/60 border-t border-border text-xs text-muted-foreground`):**
+  - When `allAccounts.length > 0 && selectedAccountIds.length === 0`: `"0 selected for this session — Copy Summary will omit transfer details."`
+  - When `usesDefaultFallback === true && selectedAccountIds.length > 0`: `"Using default accounts. Toggle any checkbox to customize this session."`
+
+### 7.3 Add / Edit Account Sheet (`Sheet.svelte`) & Delete Confirmation
+
+```text
++----------------------------------------------------+
+| [handle]                                           |
+| Add transfer account                          [X]  |
+|                                                    |
+| Type                                               |
+| [        Bank         |        E-Wallet         ]  |  <- SegmentedControl (h-11)
+|                                                    |
+| Quick pick                                         |
+| [BCA] [Mandiri] [BNI] [BRI] [SeaBank] [Jago]       |  <- min-h-[44px] wrap chips
+|                                                    |
+| Bank / Provider name *                             |
+| [ BCA                                           ]  |  <- Input (text-base, max 40)
+|                                                    |
+| Account number *                                   |
+| [ 1234567890                                    ]  |  <- inputmode="tel", tabular-nums, max 40
+|                                                    |
+| Account holder *                                   |
+| [ Budi Santoso                                  ]  |  <- Input (max 80)
+|                                                    |
+| Note (optional)                                    |
+| [ e.g. Free BI-FAST                             ]  |  <- Input (max 120)
+|                                                    |
+| Default for new sessions                    [ O ]  |  <- Switch (default true on create)
+| Auto-checked when a new session starts             |
+|                                                    |
+| [    Cancel (outline)    ] [   Save (primary)   ]  |  <- Sticky h-12 dual buttons
++----------------------------------------------------+
+```
+
+- **Quick-Pick Provider Chips (`flex flex-wrap gap-2`):** Every chip uses `min-h-[44px] px-3.5 rounded-full border text-xs font-semibold transition-colors`. Active chip (matching trimmed `providerName` case-insensitively) uses `border-primary bg-primary/10 text-primary`; inactive uses `border-border bg-card text-foreground hover:bg-muted`.
+  - `accountType === 'bank'`: `BCA`, `Mandiri`, `BNI`, `BRI`, `SeaBank`, `Jago`.
+  - `accountType === 'ewallet'`: `GoPay`, `OVO`, `DANA`, `ShopeePay`, `LinkAja`.
+  - Tapping a chip fills `providerName`, while manual typing still supports any custom provider (`1..40` chars).
+- **Dynamic Number Field:**
+  - `accountType === 'bank'`: label `"Account number"` / `"Nomor rekening"`, placeholder `"e.g. 1234567890"`.
+  - `accountType === 'ewallet'`: label `"Phone / E-Wallet number"` / `"Nomor HP / E-Wallet"`, placeholder `"e.g. 0812-3456-7890"`.
+  - Always `type="text"`, `inputmode="tel"`, `class="text-base tabular-nums"`, validated client-side against `/^[A-Za-z0-9\s\-+().]+$/` with no control characters (`\r`, `\n`), matching `src/shared/validation.ts`.
+- **Delete Confirmation (`Sheet.svelte`):**
+  - Title: `"Delete transfer account?"` / `"Hapus rekening transfer?"`
+  - Body: Displays `{providerName} · {accountNumber}` (`font-semibold tabular-nums`) + warning copy (`"This removes the account from your saved list and future session summaries."`).
+  - Footer: `Cancel` (`variant="outline"`, `h-12`) + `Delete` (`variant="destructive"`, `h-12`).
+
+### 7.4 WhatsApp-Ready Bilingual Copy Summary Format
+
+Appended to `buildSummaryText()` **only** when `app.isHost === true && selectedAccounts.length > 0`, separated from the preceding lines (participant list or session notes) by one blank line. Uses clean plain text safe for WhatsApp and Telegram (no Markdown formatting around numbers so mobile users can tap/select numbers cleanly):
+
+- **Indonesian (`locale === 'id'`):**
+  ```text
+  Transfer ke:
+  - BCA (Bank): 1234567890 a.n. Budi Santoso (Bebas admin BI-FAST)
+  - GoPay (E-Wallet): 0812-3456-7890 a.n. Budi Santoso
+  ```
+- **English (`locale === 'en'`):**
+  ```text
+  Transfer to:
+  - BCA (Bank): 1234567890 — Budi Santoso (Free BI-FAST)
+  - GoPay (E-Wallet): 0812-3456-7890 — Budi Santoso
+  ```
+- **Formatting Rules:**
+  - Omit ` ({notes})` completely when `account.notes.trim()` is empty.
+  - Preserve the exact order of `selectedAccounts` returned by `SessionPaymentAccountsResponse`.
+  - When `!app.isHost` or `selectedAccounts.length === 0`, append nothing.
+
+### 7.5 Bilingual Payment Accounts Copy Dictionary (`en.json` & `id.json`)
+
+| Key | EN | ID |
+| :--- | :--- | :--- |
+| `cost.transfer_title` | Transfer accounts | Rekening transfer |
+| `cost.transfer_summary_header` | Transfer to: | Transfer ke: |
+| `cost.transfer_selected_count` | {selected} of {total} included in Copy Summary | {selected} dari {total} masuk ke Salin Ringkasan |
+| `cost.transfer_none_selected` | 0 selected for this session — Copy Summary will omit transfer details. | 0 dipilih untuk sesi ini — Salin Ringkasan tanpa rekening transfer. |
+| `cost.transfer_using_defaults` | Using default accounts. Toggle any checkbox to customize this session. | Memakai rekening default. Centang/hapus centang untuk ubah sesi ini. |
+| `cost.transfer_empty` | Save bank or e-wallet accounts to include them in Copy Summary. | Simpan rekening bank atau e-wallet agar ikut tersalin di ringkasan. |
+| `cost.transfer_limit` | Account limit reached ({max}/{max}). | Batas maksimal rekening tercapai ({max}/{max}). |
+| `payment_accounts.add` | Add account | Tambah rekening |
+| `payment_accounts.add_short` | Add | Tambah |
+| `payment_accounts.edit` | Edit transfer account | Edit rekening transfer |
+| `payment_accounts.delete` | Delete | Hapus |
+| `payment_accounts.actions_aria` | Account actions | Aksi rekening |
+| `payment_accounts.type` | Type | Jenis |
+| `payment_accounts.type_bank` | Bank | Bank |
+| `payment_accounts.type_ewallet` | E-Wallet | E-Wallet |
+| `payment_accounts.quick_pick` | Quick pick | Pilihan cepat |
+| `payment_accounts.provider` | Bank / Provider name | Nama bank / e-wallet |
+| `payment_accounts.provider_placeholder_bank` | e.g. BCA, Mandiri | cth. BCA, Mandiri |
+| `payment_accounts.provider_placeholder_ewallet` | e.g. GoPay, DANA | cth. GoPay, DANA |
+| `payment_accounts.number_bank` | Account number | Nomor rekening |
+| `payment_accounts.number_ewallet` | Phone / E-Wallet number | Nomor HP / E-Wallet |
+| `payment_accounts.number_placeholder_bank` | e.g. 1234567890 | cth. 1234567890 |
+| `payment_accounts.number_placeholder_ewallet` | e.g. 0812-3456-7890 | cth. 0812-3456-7890 |
+| `payment_accounts.holder` | Account holder | Atas nama (a.n.) |
+| `payment_accounts.holder_placeholder` | e.g. Budi Santoso | cth. Budi Santoso |
+| `payment_accounts.holder_prefix` | {name} | a.n. {name} |
+| `payment_accounts.notes` | Note | Catatan |
+| `payment_accounts.notes_placeholder` | e.g. Free BI-FAST | cth. Bebas admin BI-FAST |
+| `payment_accounts.default_badge` | Default | Default |
+| `payment_accounts.default_label` | Default for new sessions | Jadikan default sesi baru |
+| `payment_accounts.default_hint` | Auto-checked when a new session starts. | Otomatis terpilih saat sesi baru dibuat. |
+| `payment_accounts.invalid_number` | Use letters, numbers, spaces, or - + ( ) . only. | Hanya boleh huruf, angka, spasi, atau - + ( ) . |
+| `payment_accounts.delete_title` | Delete transfer account? | Hapus rekening transfer? |
+| `payment_accounts.delete_desc` | This removes the account from your saved list and future session summaries. | Rekening ini akan dihapus dari daftar tersimpan dan ringkasan sesi berikutnya. |
+| `payment_accounts.saved` | Transfer account saved | Rekening transfer tersimpan |
+| `payment_accounts.deleted` | Transfer account deleted | Rekening transfer dihapus |

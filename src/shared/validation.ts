@@ -5,30 +5,36 @@ import {
   type BackupEnvelopeV1,
   type BackupExpenseParticipantRow,
   type BackupMatchRow,
+  type BackupPaymentAccountRow,
   type BackupPlayerRow,
   type BackupRoundBenchRow,
   type BackupRoundRow,
   type BackupSessionExpenseRow,
+  type BackupSessionPaymentAccountRow,
   type BackupSessionPlayerRow,
   type BackupSessionRow,
   type CreateClubInput,
+  type CreatePaymentAccountInput,
   type CreatePlayerInput,
   type CreateSessionInput,
   type ExpenseSummaryDto,
   type Gender,
   type GenderRule,
   type MatchStatus,
+  type PaymentAccountType,
   type RoundStatus,
   type ScheduleMode,
   type SessionFormat,
   type SessionPlayerSeedInput,
   type SessionPlayerStatus,
   type SessionStatus,
+  type SetSessionPaymentAccountsInput,
   type ShuttlecockMode,
   type SwapPlayersInput,
   type UpdateClubInput,
   type UpdateExpenseParticipantInput,
   type UpdateMatchScoreInput,
+  type UpdatePaymentAccountInput,
   type UpdatePlayerInput,
   type UpdateSessionInput,
   type UpdateSessionPlayerInput,
@@ -36,6 +42,7 @@ import {
 } from './types.js';
 
 export const MAX_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_PAYMENT_ACCOUNTS = 20;
 
 const GENDERS = new Set<string>(['M', 'F']);
 const SESSION_STATUSES = new Set<string>(['active', 'completed']);
@@ -46,6 +53,9 @@ const SP_STATUSES = new Set<string>(['active', 'resting', 'left']);
 const ROUND_STATUSES = new Set<string>(['pending', 'in_progress', 'completed']);
 const MATCH_STATUSES = new Set<string>(['pending', 'completed']);
 const SHUTTLECOCK_MODES = new Set<string>(['unit', 'tube']);
+const PAYMENT_ACCOUNT_TYPES = new Set<string>(['bank', 'ewallet']);
+const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+const ACCOUNT_NUMBER_RE = /^[A-Za-z0-9\s\-+().]+$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -552,6 +562,161 @@ export function validateUpdateExpenseParticipant(body: unknown): UpdateExpensePa
   return out;
 }
 
+// --- Payment Accounts (Host-Only) ---
+
+function parsePaymentAccountText(
+  v: unknown,
+  field: string,
+  minLen: number,
+  maxLen: number,
+): string {
+  if (typeof v !== 'string') {
+    failValidation(`${field} must be a string.`, { field });
+  }
+  if (CONTROL_CHAR_RE.test(v)) {
+    failValidation(`${field} must not contain control characters or newlines.`, { field });
+  }
+  const trimmed = v.trim();
+  if (trimmed.length < minLen || trimmed.length > maxLen) {
+    failValidation(`${field} must be ${minLen} to ${maxLen} characters.`, { field });
+  }
+  return trimmed;
+}
+
+function parsePaymentAccountNumber(v: unknown, field = 'accountNumber'): string {
+  const trimmed = parsePaymentAccountText(v, field, 1, 40);
+  if (!ACCOUNT_NUMBER_RE.test(trimmed)) {
+    failValidation(
+      `${field} may only contain letters, digits, spaces, and - + ( ) . characters.`,
+      { field },
+    );
+  }
+  return trimmed;
+}
+
+export function validateCreatePaymentAccount(body: unknown): CreatePaymentAccountInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+
+  if (typeof body.accountType !== 'string' || !PAYMENT_ACCOUNT_TYPES.has(body.accountType)) {
+    failValidation('accountType must be "bank" or "ewallet".', { field: 'accountType' });
+  }
+  const accountType = body.accountType as PaymentAccountType;
+  const providerName = parsePaymentAccountText(body.providerName, 'providerName', 1, 40);
+  const accountNumber = parsePaymentAccountNumber(body.accountNumber, 'accountNumber');
+  const accountHolder = parsePaymentAccountText(body.accountHolder, 'accountHolder', 1, 80);
+
+  let notes = '';
+  if (body.notes !== undefined) {
+    notes = parsePaymentAccountText(body.notes, 'notes', 0, 120);
+  }
+
+  let isDefault = true;
+  if (body.isDefault !== undefined) {
+    if (typeof body.isDefault !== 'boolean') {
+      failValidation('isDefault must be a boolean.', { field: 'isDefault' });
+    }
+    isDefault = body.isDefault;
+  }
+
+  let sortOrder: number | undefined;
+  if (body.sortOrder !== undefined) {
+    if (!isIntInRange(body.sortOrder, 0, 1_000_000)) {
+      failValidation('sortOrder must be a non-negative integer.', { field: 'sortOrder' });
+    }
+    sortOrder = body.sortOrder;
+  }
+
+  return {
+    accountType,
+    providerName,
+    accountNumber,
+    accountHolder,
+    notes,
+    isDefault,
+    ...(sortOrder !== undefined ? { sortOrder } : {}),
+  };
+}
+
+export function validateUpdatePaymentAccount(body: unknown): UpdatePaymentAccountInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  const out: UpdatePaymentAccountInput = {};
+
+  if (body.accountType !== undefined) {
+    if (typeof body.accountType !== 'string' || !PAYMENT_ACCOUNT_TYPES.has(body.accountType)) {
+      failValidation('accountType must be "bank" or "ewallet".', { field: 'accountType' });
+    }
+    out.accountType = body.accountType as PaymentAccountType;
+  }
+  if (body.providerName !== undefined) {
+    out.providerName = parsePaymentAccountText(body.providerName, 'providerName', 1, 40);
+  }
+  if (body.accountNumber !== undefined) {
+    out.accountNumber = parsePaymentAccountNumber(body.accountNumber, 'accountNumber');
+  }
+  if (body.accountHolder !== undefined) {
+    out.accountHolder = parsePaymentAccountText(body.accountHolder, 'accountHolder', 1, 80);
+  }
+  if (body.notes !== undefined) {
+    out.notes = parsePaymentAccountText(body.notes, 'notes', 0, 120);
+  }
+  if (body.isDefault !== undefined) {
+    if (typeof body.isDefault !== 'boolean') {
+      failValidation('isDefault must be a boolean.', { field: 'isDefault' });
+    }
+    out.isDefault = body.isDefault;
+  }
+  if (body.sortOrder !== undefined) {
+    if (!isIntInRange(body.sortOrder, 0, 1_000_000)) {
+      failValidation('sortOrder must be a non-negative integer.', { field: 'sortOrder' });
+    }
+    out.sortOrder = body.sortOrder;
+  }
+
+  if (Object.keys(out).length === 0) {
+    failValidation('At least one field must be provided to update a payment account.');
+  }
+
+  return out;
+}
+
+export function validateSetSessionPaymentAccountsInput(
+  body: unknown,
+): SetSessionPaymentAccountsInput {
+  if (!isRecord(body)) failValidation('Request body must be a JSON object.');
+  if (!Array.isArray(body.accountIds)) {
+    failValidation('accountIds must be an array of payment account IDs.', { field: 'accountIds' });
+  }
+  if (body.accountIds.length > 100) {
+    failValidation(`accountIds must contain at most ${MAX_PAYMENT_ACCOUNTS} IDs.`, {
+      field: 'accountIds',
+    });
+  }
+
+  const seen = new Set<string>();
+  const deduped: string[] = [];
+  for (let i = 0; i < body.accountIds.length; i += 1) {
+    const raw = body.accountIds[i];
+    if (!isNonEmptyString(raw, 1, 128) || CONTROL_CHAR_RE.test(raw)) {
+      failValidation(`accountIds[${i}] must be a non-empty string.`, {
+        field: `accountIds[${i}]`,
+      });
+    }
+    const id = raw.trim();
+    if (!seen.has(id)) {
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+
+  if (deduped.length > MAX_PAYMENT_ACCOUNTS) {
+    failValidation(`At most ${MAX_PAYMENT_ACCOUNTS} payment accounts may be selected.`, {
+      field: 'accountIds',
+    });
+  }
+
+  return { accountIds: deduped };
+}
+
 /**
  * Pure deterministic integer cost-split calculation.
  * - totalCost = courtFee + (shuttlecockQty * shuttlecockUnitPrice) + extraFee
@@ -776,6 +941,10 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
     }
     const per_court_queue: 0 | 1 =
       r.per_court_queue === undefined ? 0 : reqBool01(r, 'per_court_queue', ctx);
+    const payment_accounts_customized: 0 | 1 =
+      r.payment_accounts_customized === undefined
+        ? 0
+        : reqBool01(r, 'payment_accounts_customized', ctx);
     return {
       id,
       club_id,
@@ -791,6 +960,7 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       avoid_repeats: reqBool01(r, 'avoid_repeats', ctx),
       fair_bench_rotation: reqBool01(r, 'fair_bench_rotation', ctx),
       per_court_queue,
+      payment_accounts_customized,
       started_at: reqStr(r, 'started_at', ctx, 1, 64),
       ended_at: optStr(r, 'ended_at', ctx, 64),
       created_at: reqStr(r, 'created_at', ctx, 1, 64),
@@ -1020,6 +1190,122 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
     };
   });
 
+  // 10. paymentAccounts (optional for backward compatibility with older v1 backups)
+  const paymentAccountIds = new Set<string>();
+  let paymentAccounts: BackupPaymentAccountRow[] = [];
+  if (raw.data.paymentAccounts !== undefined) {
+    if (!Array.isArray(raw.data.paymentAccounts)) {
+      failBackup('Backup data.paymentAccounts must be an array.');
+    }
+    if (raw.data.paymentAccounts.length > MAX_PAYMENT_ACCOUNTS) {
+      failBackup(`Backup data.paymentAccounts exceeds maximum of ${MAX_PAYMENT_ACCOUNTS} accounts.`);
+    }
+    paymentAccounts = (raw.data.paymentAccounts as unknown[]).map((r, i) => {
+      const ctx = `data.paymentAccounts[${i}]`;
+      if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+      const id = reqStr(r, 'id', ctx, 1, 128);
+      if (CONTROL_CHAR_RE.test(id)) {
+        failBackup(`${ctx}.id must not contain control characters.`);
+      }
+      if (paymentAccountIds.has(id)) failBackup(`Duplicate payment_account id: ${id}`);
+      paymentAccountIds.add(id);
+
+      const account_type = reqEnum<PaymentAccountType>(
+        r,
+        'account_type',
+        ctx,
+        PAYMENT_ACCOUNT_TYPES,
+      );
+
+      const rawProvider = reqStr(r, 'provider_name', ctx, 1, 40);
+      if (CONTROL_CHAR_RE.test(rawProvider)) {
+        failBackup(`${ctx}.provider_name must not contain control characters.`);
+      }
+      const provider_name = rawProvider.trim();
+      if (provider_name.length < 1 || provider_name.length > 40) {
+        failBackup(`${ctx}.provider_name length out of bounds.`);
+      }
+
+      const rawNumber = reqStr(r, 'account_number', ctx, 1, 40);
+      if (CONTROL_CHAR_RE.test(rawNumber)) {
+        failBackup(`${ctx}.account_number must not contain control characters.`);
+      }
+      const account_number = rawNumber.trim();
+      if (
+        account_number.length < 1 ||
+        account_number.length > 40 ||
+        !ACCOUNT_NUMBER_RE.test(account_number)
+      ) {
+        failBackup(`${ctx}.account_number contains invalid characters or length.`);
+      }
+
+      const rawHolder = reqStr(r, 'account_holder', ctx, 1, 80);
+      if (CONTROL_CHAR_RE.test(rawHolder)) {
+        failBackup(`${ctx}.account_holder must not contain control characters.`);
+      }
+      const account_holder = rawHolder.trim();
+      if (account_holder.length < 1 || account_holder.length > 80) {
+        failBackup(`${ctx}.account_holder length out of bounds.`);
+      }
+
+      const rawNotes = r.notes;
+      if (typeof rawNotes !== 'string' || CONTROL_CHAR_RE.test(rawNotes)) {
+        failBackup(`${ctx}.notes must be a string without control characters.`);
+      }
+      const notes = rawNotes.trim();
+      if (notes.length > 120) {
+        failBackup(`${ctx}.notes must be at most 120 characters.`);
+      }
+
+      return {
+        id,
+        account_type,
+        provider_name,
+        account_number,
+        account_holder,
+        notes,
+        is_default: reqBool01(r, 'is_default', ctx),
+        sort_order: reqInt(r, 'sort_order', ctx, 0, 1_000_000),
+        created_at: reqStr(r, 'created_at', ctx, 1, 64),
+        updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
+      };
+    });
+  }
+
+  // 11. sessionPaymentAccounts (optional for backward compatibility with older v1 backups)
+  const spaPks = new Set<string>();
+  let sessionPaymentAccounts: BackupSessionPaymentAccountRow[] = [];
+  if (raw.data.sessionPaymentAccounts !== undefined) {
+    if (!Array.isArray(raw.data.sessionPaymentAccounts)) {
+      failBackup('Backup data.sessionPaymentAccounts must be an array.');
+    }
+    sessionPaymentAccounts = (raw.data.sessionPaymentAccounts as unknown[]).map((r, i) => {
+      const ctx = `data.sessionPaymentAccounts[${i}]`;
+      if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
+      const session_id = reqStr(r, 'session_id', ctx, 1, 128);
+      const payment_account_id = reqStr(r, 'payment_account_id', ctx, 1, 128);
+      if (!sessionIds.has(session_id)) {
+        failBackup(`${ctx}.session_id references unknown session: ${session_id}`);
+      }
+      if (!paymentAccountIds.has(payment_account_id)) {
+        failBackup(
+          `${ctx}.payment_account_id references unknown payment_account: ${payment_account_id}`,
+        );
+      }
+      const pk = `${session_id}:${payment_account_id}`;
+      if (spaPks.has(pk)) {
+        failBackup(`Duplicate session_payment_accounts PK in ${ctx}`);
+      }
+      spaPks.add(pk);
+      return {
+        session_id,
+        payment_account_id,
+        sort_order: reqInt(r, 'sort_order', ctx, 0, 1_000_000),
+        created_at: reqStr(r, 'created_at', ctx, 1, 64),
+      };
+    });
+  }
+
   return {
     schemaVersion: 1,
     exportedAt: raw.exportedAt,
@@ -1034,6 +1320,8 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       roundBenches,
       sessionExpenses,
       expenseParticipants,
+      paymentAccounts,
+      sessionPaymentAccounts,
     },
   };
 }

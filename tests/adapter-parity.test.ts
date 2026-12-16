@@ -130,6 +130,69 @@ async function runAdapterParitySuite(db: DbAdapter) {
 
   const missing = await db.queryOne('SELECT id FROM players WHERE id = ?', ['does-not-exist']);
   expect(missing).toBeNull();
+
+  // Payment accounts + session_payment_accounts CRUD & ON DELETE CASCADE parity (0003)
+  await db.batch([
+    {
+      sql: `INSERT INTO sessions (
+              id, club_id, title, status, format, gender_rule, schedule_mode,
+              court_count, target_score, total_rounds,
+              skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
+              started_at, ended_at, created_at, updated_at
+            ) VALUES (?, ?, ?, 'active', 'doubles', 'any', 'round_by_round', 1, 21, NULL, 1, 1, 1, 0, ?, NULL, ?, ?)`,
+      params: ['s-pa-1', 'c-1', 'Friday Session', now, now, now],
+    },
+    {
+      sql: `INSERT INTO payment_accounts (
+              id, account_type, provider_name, account_number, account_holder,
+              notes, is_default, sort_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: ['pa-1', 'bank', 'BCA', '1234567890', 'Budi Santoso', '', 1, 0, now, now],
+    },
+    {
+      sql: `INSERT INTO payment_accounts (
+              id, account_type, provider_name, account_number, account_holder,
+              notes, is_default, sort_order, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: ['pa-2', 'ewallet', 'GoPay', '0812-3456-7890', 'Sari Dewi', 'Use note', 0, 1, now, now],
+    },
+    {
+      sql: `INSERT INTO session_payment_accounts (
+              session_id, payment_account_id, sort_order, created_at
+            ) VALUES (?, ?, ?, ?)`,
+      params: ['s-pa-1', 'pa-1', 0, now],
+    },
+    {
+      sql: `INSERT INTO session_payment_accounts (
+              session_id, payment_account_id, sort_order, created_at
+            ) VALUES (?, ?, ?, ?)`,
+      params: ['s-pa-1', 'pa-2', 1, now],
+    },
+  ]);
+
+  const sessFlag = await db.queryOne<{ payment_accounts_customized: number }>(
+    'SELECT payment_accounts_customized FROM sessions WHERE id = ?',
+    ['s-pa-1'],
+  );
+  expect(Number(sessFlag?.payment_accounts_customized)).toBe(0);
+
+  // Deleting payment_account cascades out of session_payment_accounts
+  const delAccount = await db.execute('DELETE FROM payment_accounts WHERE id = ?', ['pa-1']);
+  expect(delAccount.changes).toBe(1);
+  const remainingLinks = await db.query<{ payment_account_id: string }>(
+    'SELECT payment_account_id FROM session_payment_accounts WHERE session_id = ? ORDER BY sort_order ASC',
+    ['s-pa-1'],
+  );
+  expect(remainingLinks).toEqual([{ payment_account_id: 'pa-2' }]);
+
+  // Deleting session cascades out remaining session_payment_accounts rows
+  const delSession = await db.execute('DELETE FROM sessions WHERE id = ?', ['s-pa-1']);
+  expect(delSession.changes).toBe(1);
+  const afterSessionDelete = await db.query<{ payment_account_id: string }>(
+    'SELECT payment_account_id FROM session_payment_accounts WHERE session_id = ?',
+    ['s-pa-1'],
+  );
+  expect(afterSessionDelete).toEqual([]);
 }
 
 describe('DbAdapter Parity & SQLite WAL Persistence', () => {
@@ -165,7 +228,11 @@ describe('DbAdapter Parity & SQLite WAL Persistence', () => {
     expect(Number(db1.pragma('synchronous'))).toBe(1); // NORMAL = 1
 
     const firstRun = await runMigrations(db1);
-    expect(firstRun).toEqual(['0001_initial_schema.sql', '0002_per_court_queue.sql']);
+    expect(firstRun).toEqual([
+      '0001_initial_schema.sql',
+      '0002_per_court_queue.sql',
+      '0003_payment_accounts.sql',
+    ]);
 
     const secondRun = await runMigrations(db1);
     expect(secondRun).toEqual([]);

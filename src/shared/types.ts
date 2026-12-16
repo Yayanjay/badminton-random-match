@@ -7,6 +7,7 @@ export type SessionPlayerStatus = 'active' | 'resting' | 'left';
 export type RoundStatus = 'pending' | 'in_progress' | 'completed';
 export type MatchStatus = 'pending' | 'completed';
 export type ShuttlecockMode = 'unit' | 'tube';
+export type PaymentAccountType = 'bank' | 'ewallet';
 
 export type ErrorCode =
   | 'INVALID_PIN'
@@ -288,6 +289,53 @@ export interface UpdateExpenseParticipantInput {
   isPaid?: boolean;
 }
 
+// --- Payment Accounts (Host-Only PII) ---
+
+export interface PaymentAccountDto {
+  id: string;
+  accountType: PaymentAccountType;
+  providerName: string;
+  accountNumber: string;
+  accountHolder: string;
+  notes: string;
+  isDefault: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePaymentAccountInput {
+  accountType: PaymentAccountType;
+  providerName: string;
+  accountNumber: string;
+  accountHolder: string;
+  notes?: string;
+  isDefault?: boolean;
+  sortOrder?: number;
+}
+
+export interface UpdatePaymentAccountInput {
+  accountType?: PaymentAccountType;
+  providerName?: string;
+  accountNumber?: string;
+  accountHolder?: string;
+  notes?: string;
+  isDefault?: boolean;
+  sortOrder?: number;
+}
+
+export interface SessionPaymentAccountsResponse {
+  sessionId: string;
+  usesDefaultFallback: boolean;
+  selectedAccountIds: string[];
+  selectedAccounts: PaymentAccountDto[];
+  allAccounts: PaymentAccountDto[];
+}
+
+export interface SetSessionPaymentAccountsInput {
+  accountIds: string[];
+}
+
 export interface CourtQueueSlotDto {
   courtNumber: number;
   courtMatchNumber: number;
@@ -455,6 +503,7 @@ export interface BackupSessionRow {
   avoid_repeats: 0 | 1;
   fair_bench_rotation: 0 | 1;
   per_court_queue: 0 | 1;
+  payment_accounts_customized?: 0 | 1;
   started_at: string;
   ended_at: string | null;
   created_at: string;
@@ -525,6 +574,26 @@ export interface BackupExpenseParticipantRow {
   updated_at: string;
 }
 
+export interface BackupPaymentAccountRow {
+  id: string;
+  account_type: PaymentAccountType;
+  provider_name: string;
+  account_number: string;
+  account_holder: string;
+  notes: string;
+  is_default: 0 | 1;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BackupSessionPaymentAccountRow {
+  session_id: string;
+  payment_account_id: string;
+  sort_order: number;
+  created_at: string;
+}
+
 export interface BackupDataV1 {
   clubs: BackupClubRow[];
   players: BackupPlayerRow[];
@@ -535,6 +604,8 @@ export interface BackupDataV1 {
   roundBenches: BackupRoundBenchRow[];
   sessionExpenses: BackupSessionExpenseRow[];
   expenseParticipants: BackupExpenseParticipantRow[];
+  paymentAccounts?: BackupPaymentAccountRow[];
+  sessionPaymentAccounts?: BackupSessionPaymentAccountRow[];
 }
 
 export interface BackupEnvelopeV1 {

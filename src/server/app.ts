@@ -15,6 +15,7 @@ import {
 import { BackupRepository } from './repositories/backup.repo.js';
 import { ClubsRepository } from './repositories/clubs.repo.js';
 import { ExpensesRepository } from './repositories/expenses.repo.js';
+import { PaymentAccountsRepository } from './repositories/payment-accounts.repo.js';
 import { RoundsRepository } from './repositories/rounds.repo.js';
 import { SessionsRepository } from './repositories/sessions.repo.js';
 import { StatsRepository } from './repositories/stats.repo.js';
@@ -22,6 +23,7 @@ import { createAuthRoutes, type ClientIpResolver } from './routes/auth.routes.js
 import { createBackupRoutes } from './routes/backup.routes.js';
 import { createClubsRoutes } from './routes/clubs.routes.js';
 import { createExpensesRoutes } from './routes/expenses.routes.js';
+import { createPaymentAccountsRoutes } from './routes/payment-accounts.routes.js';
 import { createRoundsRoutes } from './routes/rounds.routes.js';
 import { createSessionsRoutes } from './routes/sessions.routes.js';
 import { createStatsRoutes } from './routes/stats.routes.js';
@@ -77,6 +79,7 @@ export function createApp(deps: CreateAppDeps): Hono {
   const sessionsRepo = new SessionsRepository(deps.db);
   const roundsRepo = new RoundsRepository(deps.db);
   const expensesRepo = new ExpensesRepository(deps.db);
+  const paymentAccountsRepo = new PaymentAccountsRepository(deps.db);
   const statsRepo = new StatsRepository(deps.db);
   const backupRepo = new BackupRepository(deps.db);
 
@@ -129,6 +132,7 @@ export function createApp(deps: CreateAppDeps): Hono {
   );
   app.route('/api', createRoundsRoutes({ sessionsRepo, roundsRepo, statsRepo, hostGuard, nowIso }));
   app.route('/api', createExpensesRoutes({ expensesRepo, hostGuard, nowIso }));
+  app.route('/api', createPaymentAccountsRoutes({ paymentAccountsRepo, hostGuard, nowIso }));
   app.route('/api', createStatsRoutes({ statsRepo }));
   app.route('/api', createBackupRoutes({ backupRepo, hostGuard, nowIso }));
 

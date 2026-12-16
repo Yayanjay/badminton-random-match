@@ -1143,4 +1143,211 @@ sequenceDiagram
 - **Sticker True Transparency:** Exported `sticker` PNG verified to have alpha `0` on corner background pixels (`rgba(0,0,0,0)`).
 - **Strict CSP Zero Violations:** Opening `ShareRecapSheet`, toggling all formats/themes, and triggering download emits `0` console/CSP errors under `img-src 'self' data:` and `font-src 'self'`.
 
+---
+
+## 13. Multiple Payment Accounts for Cost Splitter (`ZAY-54`)
+
+Allows the Host to save reusable club/treasurer **bank accounts and e-wallets** once (e.g., BCA, Mandiri, BNI, BRI, SeaBank, GoPay, OVO, DANA, ShopeePay) and select which accounts apply to each session's Cost Splitter and **Copy Summary** text. 100% manual transfer info copy (zero payment gateway, zero monetization, MIT open-source).
+
+### 13.1 Strict Privacy & Fail-Closed Security Model (Host PIN Required ONLY)
+Because session URLs are publicly shareable read-only links, bank account numbers and e-wallet phone numbers are treated as **Host-only PII**:
+1. **Zero Public Exposure:** Neither `GET /api/sessions/:id` nor `GET /api/sessions/:id/expense` may ever return payment account numbers, holder names, or selected payment account IDs (keeping public `ETag`/`304` responses completely PII-free).
+2. **Dedicated Host-Gated Endpoints Only:** Every route that reads or mutates payment accounts is protected by `deps.hostGuard` (returning `401 UNAUTHORIZED` when unauthenticated, or `503 HOST_PIN_NOT_CONFIGURED` if `HOST_PIN` is unset) and emits `Cache-Control: no-store`.
+3. **Backup Export Auth Verified:** `GET /api/backup/export` (`src/server/routes/backup.routes.ts`) is **already gated by `deps.hostGuard`** with `Cache-Control: no-store`, so including payment accounts in Backup v1 exports never exposes PII publicly.
+4. **Client-Side Hygiene:** The Svelte frontend fetches payment accounts only when `app.isHost === true`, clears in-memory payment account state immediately upon `POST /api/auth/lock`, never renders transfer details in Read-Only mode, and omits the transfer block from Read-Only **Copy Summary**.
+
+### 13.2 Database Migration (`migrations/0003_payment_accounts.sql`)
+Additive, idempotent, and compatible with both **Cloudflare D1** and **VPS SQLite 3 (`better-sqlite3` WAL)** with zero table rebuilds:
+
+```sql
+-- 0003_payment_accounts.sql
+-- Adds Host-only reusable payment accounts (bank/e-wallet) and per-session selection
+
+ALTER TABLE sessions
+  ADD COLUMN payment_accounts_customized INTEGER NOT NULL DEFAULT 0
+  CHECK (payment_accounts_customized IN (0, 1));
+
+CREATE TABLE IF NOT EXISTS payment_accounts (
+    id TEXT PRIMARY KEY,
+    account_type TEXT NOT NULL CHECK (account_type IN ('bank', 'ewallet')),
+    provider_name TEXT NOT NULL CHECK (length(trim(provider_name)) BETWEEN 1 AND 40),
+    account_number TEXT NOT NULL CHECK (length(trim(account_number)) BETWEEN 1 AND 40),
+    account_holder TEXT NOT NULL CHECK (length(trim(account_holder)) BETWEEN 1 AND 80),
+    notes TEXT NOT NULL DEFAULT '' CHECK (length(notes) <= 120),
+    is_default INTEGER NOT NULL DEFAULT 1 CHECK (is_default IN (0, 1)),
+    sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payment_accounts_order
+  ON payment_accounts(sort_order ASC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS session_payment_accounts (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    payment_account_id TEXT NOT NULL REFERENCES payment_accounts(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, payment_account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_payment_accounts_session
+  ON session_payment_accounts(session_id, sort_order ASC);
+```
+
+#### Default vs. Explicit Override (Including Explicit 0-Account Selection)
+- **Brand-New / Uncustomized Session (`sessions.payment_accounts_customized = 0`):**
+  - `GET /api/sessions/:id/expense/payment-accounts` resolves `selectedAccounts` automatically from `payment_accounts WHERE is_default = 1 ORDER BY sort_order ASC, created_at ASC` and returns `usesDefaultFallback: true`.
+- **Customized Session (`sessions.payment_accounts_customized = 1`):**
+  - Set atomically when the Host saves `PUT /api/sessions/:id/expense/payment-accounts`.
+  - Resolves `selectedAccounts` strictly from `session_payment_accounts` joined with `payment_accounts` (ordered by `session_payment_accounts.sort_order ASC`).
+  - If the Host submits `{ accountIds: [] }`, `payment_accounts_customized` becomes `1` and `session_payment_accounts` has 0 rows for that session, so the session explicitly resolves to **0 accounts** (`usesDefaultFallback: false`, `selectedAccounts: []`) rather than falling back to defaults.
+- **Why link to `sessions(id)` instead of `session_expenses(id)`:** The Host can pick transfer accounts on a session before `session_expenses` is saved, and `ON DELETE CASCADE` cleans up both session deletion and account deletion automatically.
+
+### 13.3 Entity Relationship Diagram
+
+```mermaid
+erDiagram
+    sessions ||--o{ session_payment_accounts : selects
+    payment_accounts ||--o{ session_payment_accounts : included_in
+
+    sessions {
+        text id PK
+        integer payment_accounts_customized
+    }
+
+    payment_accounts {
+        text id PK
+        text account_type
+        text provider_name
+        text account_number
+        text account_holder
+        text notes
+        integer is_default
+        integer sort_order
+        text created_at
+        text updated_at
+    }
+
+    session_payment_accounts {
+        text session_id FK
+        text payment_account_id FK
+        integer sort_order
+        text created_at
+    }
+```
+
+### 13.4 Host-Only Privacy Boundary Sequence Flow
+
+```mermaid
+sequenceDiagram
+    actor RO as Read-Only Player
+    actor H as Unlocked Host
+    participant FE as CostSplitterPage
+    participant API as Hono API (hostGuard)
+    participant DB as SQLite / D1
+
+    RO->>FE: Open /cost/:sessionId (No PIN)
+    FE->>API: GET /api/sessions/:id/expense (Public)
+    API->>DB: Read session_expenses + participants only
+    API-->>FE: 200 OK (Zero payment account fields)
+    RO->>FE: Tap "Copy Summary"
+    FE-->>RO: Copies split totals (Transfer section omitted)
+
+    opt Direct unauthenticated probe
+        RO->>API: GET /api/payment-accounts or /expense/payment-accounts
+        API-->>RO: 401 UNAUTHORIZED (Fail-closed)
+    end
+
+    H->>FE: Unlock Host PIN -> Open /cost/:sessionId
+    FE->>API: GET /api/sessions/:id/expense/payment-accounts (Cookie)
+    API->>DB: Resolve defaults or session_payment_accounts
+    API-->>FE: 200 OK (Cache-Control: no-store) { selectedAccounts, allAccounts }
+    H->>FE: Toggle treasurer accounts -> Save
+    FE->>API: PUT /api/sessions/:id/expense/payment-accounts { accountIds }
+    API->>DB: batch(DELETE old, INSERT new, SET payment_accounts_customized=1)
+    API-->>FE: 200 OK { selectedAccounts }
+    H->>FE: Tap "Copy Summary"
+    FE-->>H: Copies split totals + selected Bank/E-Wallet accounts
+```
+
+### 13.5 Host-Only HTTP API Contracts & TypeScript DTOs
+
+#### TypeScript DTOs (`src/shared/types.ts`)
+```ts
+export type PaymentAccountType = 'bank' | 'ewallet';
+
+export interface PaymentAccountDto {
+  id: string;
+  accountType: PaymentAccountType;
+  providerName: string;   // e.g., "BCA", "Mandiri", "GoPay", "DANA" (1..40 chars)
+  accountNumber: string;  // digits/alphanumeric/spaces/hyphens (1..40 chars)
+  accountHolder: string;  // e.g., "Budi Santoso" (1..80 chars)
+  notes: string;          // optional short hint (0..120 chars)
+  isDefault: boolean;     // auto-included on uncustomized sessions
+  sortOrder: number;      // non-negative integer
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePaymentAccountInput {
+  accountType: PaymentAccountType;
+  providerName: string;
+  accountNumber: string;
+  accountHolder: string;
+  notes?: string;
+  isDefault?: boolean;    // default true
+  sortOrder?: number;     // default max(sort_order) + 1
+}
+
+export interface UpdatePaymentAccountInput {
+  accountType?: PaymentAccountType;
+  providerName?: string;
+  accountNumber?: string;
+  accountHolder?: string;
+  notes?: string;
+  isDefault?: boolean;
+  sortOrder?: number;
+}
+
+export interface SessionPaymentAccountsResponse {
+  sessionId: string;
+  usesDefaultFallback: boolean;      // true when payment_accounts_customized === 0
+  selectedAccountIds: string[];      // ordered selected IDs
+  selectedAccounts: PaymentAccountDto[];
+  allAccounts: PaymentAccountDto[];  // full saved list for Host checkboxes
+}
+
+export interface SetSessionPaymentAccountsInput {
+  accountIds: string[];              // deduplicated ordered IDs; [] = explicitly 0 accounts
+}
+```
+
+#### Endpoint Catalog (100% `hostGuard` Enforced)
+| Method | Path | Access | Request / Behavior | Headers / Status Codes |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET` | `/api/payment-accounts` | **Host** | Lists all saved accounts ordered by `sort_order ASC, created_at ASC`. Returns `{ accounts: PaymentAccountDto[] }`. | `Cache-Control: no-store`; `200`, `401`, `503` |
+| `POST` | `/api/payment-accounts` | **Host** | Validates `CreatePaymentAccountInput` and enforces max **20** saved accounts. Inserts and returns `{ account }`. | `201`, `400`, `401`, `503` |
+| `PATCH` | `/api/payment-accounts/:accountId` | **Host** | Validates `UpdatePaymentAccountInput`. Updates fields & `updated_at`, returns `{ account }`. | `200`, `400`, `401`, `404`, `503` |
+| `DELETE` | `/api/payment-accounts/:accountId` | **Host** | Deletes account (cascades from `session_payment_accounts`). | `204`, `401`, `404`, `503` |
+| `GET` | `/api/sessions/:id/expense/payment-accounts` | **Host** | Verifies session exists (`404` if not), resolves default vs customized selection, returns `SessionPaymentAccountsResponse`. | `Cache-Control: no-store`; `200`, `401`, `404`, `503` |
+| `PUT` | `/api/sessions/:id/expense/payment-accounts` | **Host** | Accepts `{ accountIds: string[] }` (deduplicates while preserving order; verifies every ID exists in `payment_accounts`, else `400 VALIDATION_ERROR`). Atomically via `db.batch()`: deletes old `session_payment_accounts`, inserts new rows with `sort_order = index`, sets `sessions.payment_accounts_customized = 1` and `updated_at`. Returns `SessionPaymentAccountsResponse`. | `Cache-Control: no-store`; `200`, `400`, `401`, `404`, `503` |
+
+#### Validation Rules (`src/shared/validation.ts`)
+- `accountType`: strictly `'bank' | 'ewallet'`.
+- `providerName`: trimmed string, `1..40` chars, no control characters (`\r`, `\n`).
+- `accountNumber`: trimmed string, `1..40` chars, allowed charset `/^[A-Za-z0-9\s\-+().]+$/` (supports bank account numbers, virtual accounts, and e-wallet phone numbers cleanly without injection/newline spoofing in Copy Summary).
+- `accountHolder`: trimmed string, `1..80` chars, no control characters.
+- `notes`: trimmed string, `0..120` chars, no control characters.
+- Max saved accounts cap: `20` (`400 VALIDATION_ERROR` if creating a 21st account).
+
+### 13.6 Backup v1 Export & Import Compatibility
+- **Auth Guard:** `GET /api/backup/export` and `POST /api/backup/import` remain strictly gated by `deps.hostGuard` (`Cache-Control: no-store`).
+- **Envelope (`schemaVersion: 1`, backward-compatible):**
+  - Add optional `payment_accounts_customized?: 0 | 1` to `BackupSessionRow` (defaults to `0` on import when absent).
+  - Add optional `paymentAccounts?: BackupPaymentAccountRow[]` and `sessionPaymentAccounts?: BackupSessionPaymentAccountRow[]` to `BackupDataV1` (both default to `[]` on import when absent in older v1 backup files).
+- **Atomic Import Order (`BackupRepository.importBackupAtomic`):**
+  - **Delete (reverse FK):** `session_payment_accounts`, `payment_accounts` alongside existing child-to-parent deletes.
+  - **Insert (forward FK):** Insert `payment_accounts` before `session_payment_accounts`, and insert `session_payment_accounts` after both `sessions` and `payment_accounts`.
+  - **Referential Validation (`validateBackupEnvelope`):** Every `session_payment_accounts.session_id` must exist in `data.sessions`, and every `session_payment_accounts.payment_account_id` must exist in `data.paymentAccounts`; reject malformed or oversized (`> 20` accounts) payloads with `400 BACKUP_INVALID` before mutating the DB.
+
+
 

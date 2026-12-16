@@ -6,10 +6,12 @@ import type {
   BackupEnvelopeV1,
   ClubDto,
   CreateClubInput,
+  CreatePaymentAccountInput,
   CreatePlayerInput,
   CreateSessionInput,
   ErrorCode,
   MatchDto,
+  PaymentAccountDto,
   PlayerDto,
   RoundDto,
   RoundStatus,
@@ -18,13 +20,16 @@ import type {
   SessionFormat,
   SessionLeaderboardEntry,
   SessionListItemDto,
+  SessionPaymentAccountsResponse,
   SessionPlayerDto,
   SessionSnapshotDto,
   SessionStatus,
+  SetSessionPaymentAccountsInput,
   SwapPlayersInput,
   UpdateClubInput,
   UpdateExpenseParticipantInput,
   UpdateMatchScoreInput,
+  UpdatePaymentAccountInput,
   UpdatePlayerInput,
   UpdateSessionInput,
   UpdateSessionPlayerInput,
@@ -341,6 +346,51 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sessionId)}/expense/participants/${encodeURIComponent(spId)}`,
       {
         method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+  },
+
+  // Payment Accounts (Host-Only)
+  listPaymentAccounts(): Promise<{ accounts: PaymentAccountDto[] }> {
+    return request<{ accounts: PaymentAccountDto[] }>('/api/payment-accounts');
+  },
+  createPaymentAccount(input: CreatePaymentAccountInput): Promise<{ account: PaymentAccountDto }> {
+    return request<{ account: PaymentAccountDto }>('/api/payment-accounts', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+  updatePaymentAccount(
+    accountId: string,
+    input: UpdatePaymentAccountInput,
+  ): Promise<{ account: PaymentAccountDto }> {
+    return request<{ account: PaymentAccountDto }>(
+      `/api/payment-accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+  },
+  deletePaymentAccount(accountId: string): Promise<void> {
+    return request<void>(`/api/payment-accounts/${encodeURIComponent(accountId)}`, {
+      method: 'DELETE',
+    });
+  },
+  getSessionPaymentAccounts(sessionId: string): Promise<SessionPaymentAccountsResponse> {
+    return request<SessionPaymentAccountsResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/expense/payment-accounts`,
+    );
+  },
+  setSessionPaymentAccounts(
+    sessionId: string,
+    input: SetSessionPaymentAccountsInput,
+  ): Promise<SessionPaymentAccountsResponse> {
+    return request<SessionPaymentAccountsResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/expense/payment-accounts`,
+      {
+        method: 'PUT',
         body: JSON.stringify(input),
       },
     );

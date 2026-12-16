@@ -452,3 +452,388 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
     await ctx.close();
   }, 30_000);
 });
+
+describe('Playwright 375px Host-Only Payment Accounts & Copy Summary E2E (ZAY-57)', () => {
+  let browser: Browser;
+  let serverProc: ChildProcess | null = null;
+  let tmpDir: string;
+  let baseUrl: string;
+  let hostCtx: BrowserContext;
+  let playerCtx: BrowserContext;
+  let hostPage: Page;
+  let playerPage: Page;
+  let sessionId: string;
+  const hostErrors: string[] = [];
+  const playerErrors: string[] = [];
+  const playerPaymentRequests: string[] = [];
+
+  async function readCopiedSummary(page: Page): Promise<string> {
+    await page.getByRole('button', { name: /^(Copy summary|Salin ringkasan)$/ }).click();
+    const fallbackArea = page.locator('textarea[readonly]');
+    if (await fallbackArea.isVisible({ timeout: 400 }).catch(() => false)) {
+      const value = await fallbackArea.inputValue();
+      await page.getByRole('dialog').getByRole('button', { name: /^(Close|Tutup)$/ }).click();
+      return value;
+    }
+    return page.evaluate(() => navigator.clipboard.readText());
+  }
+
+  async function assertNoHorizontalOverflow(page: Page) {
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    expect(overflow).toBe(false);
+  }
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brm-e2e-pa-'));
+    const port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = await startCompiledServer({
+      port,
+      dbPath: path.join(tmpDir, 'e2e-pa.sqlite'),
+      hostPin: '357911',
+    });
+
+    browser = await chromium.launch({
+      executablePath: CHROME_PATH,
+      headless: true,
+      args: ['--no-sandbox'],
+    });
+
+    hostCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+    playerCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+
+    await hostCtx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+    await playerCtx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+
+    const cspScript = () => {
+      window.addEventListener('securitypolicyviolation', (e) => {
+        console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI}`);
+      });
+    };
+    await hostCtx.addInitScript(cspScript);
+    await playerCtx.addInitScript(cspScript);
+
+    hostPage = await hostCtx.newPage();
+    playerPage = await playerCtx.newPage();
+
+    hostPage.on('pageerror', (err) => hostErrors.push(`pageerror: ${err.message}`));
+    hostPage.on('console', (msg) => {
+      if (msg.type() === 'error') hostErrors.push(`console.error: ${msg.text()}`);
+    });
+    playerPage.on('pageerror', (err) => playerErrors.push(`pageerror: ${err.message}`));
+    playerPage.on('console', (msg) => {
+      if (msg.type() === 'error') playerErrors.push(`console.error: ${msg.text()}`);
+    });
+    playerPage.on('request', (req) => {
+      if (req.url().includes('payment-accounts')) {
+        playerPaymentRequests.push(`${req.method()} ${req.url()}`);
+      }
+    });
+    playerPage.on('response', (res) => {
+      if (res.url().includes('payment-accounts')) {
+        playerPaymentRequests.push(`RES ${res.status()} ${res.url()}`);
+      }
+    });
+
+    // Unlock Host PIN in hostPage and seed a session + expense
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('button', { name: 'Read only' }).click();
+    await enterPinInModal(hostPage, '357911');
+    await waitVisible(hostPage.getByRole('button', { name: 'Host' }));
+
+    sessionId = await hostPage.evaluate(async () => {
+      const createRes = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Mabar ZAY-57',
+          format: 'doubles',
+          scheduleMode: 'round_by_round',
+          courtCount: 1,
+          players: [
+            { displayName: 'Adi' },
+            { displayName: 'Budi' },
+            { displayName: 'Candra' },
+            { displayName: 'Dodi' },
+          ],
+          generateFirstRound: false,
+        }),
+      });
+      if (!createRes.ok) throw new Error(`Create session failed: ${createRes.status}`);
+      const created = (await createRes.json()) as { session: { id: string } };
+      const id = created.session.id;
+
+      const expRes = await fetch(`/api/sessions/${encodeURIComponent(id)}/expense`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currency: 'IDR',
+          courtFee: 100000,
+          shuttlecockMode: 'unit',
+          shuttlecockQty: 0,
+          shuttlecockUnitPrice: 0,
+          extraFee: 0,
+          notes: '',
+        }),
+      });
+      if (!expRes.ok) throw new Error(`Upsert expense failed: ${expRes.status}`);
+      return id;
+    });
+  }, 30_000);
+
+  afterAll(async () => {
+    await hostCtx?.close().catch(() => {});
+    await playerCtx?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await stopServer(serverProc);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('hides transfer accounts from Read-Only visitors with zero API probes and omits them from Copy Summary', async () => {
+    await playerPage.goto(`${baseUrl}/cost/${sessionId}`, { waitUntil: 'networkidle' });
+    await waitVisible(playerPage.getByText(/100[.,]000/));
+
+    await waitCount(playerPage.getByRole('heading', { name: /Transfer accounts|Rekening transfer/i }), 0);
+    await waitCount(playerPage.getByRole('checkbox'), 0);
+    await waitCount(playerPage.getByRole('button', { name: /^(Add|Add account)$/ }), 0);
+    expect(playerPaymentRequests).toEqual([]);
+
+    const summary = await readCopiedSummary(playerPage);
+    expect(summary).toContain('Mabar ZAY-57');
+    expect(summary).toContain('- Adi:');
+    expect(summary).not.toContain('Transfer to:');
+    expect(summary).not.toContain('Transfer ke:');
+    expect(summary.endsWith('\n')).toBe(false);
+
+    await assertNoHorizontalOverflow(playerPage);
+  }, 30_000);
+
+  it('supports Host account CRUD, bilingual Copy Summary formatting, explicit 0-selection persistence, and lock cleanup', async () => {
+    await hostPage.goto(`${baseUrl}/cost/${sessionId}`, { waitUntil: 'networkidle' });
+    await waitVisible(hostPage.getByRole('heading', { name: 'Transfer accounts' }));
+    await waitVisible(
+      hostPage.getByText('Save bank or e-wallet accounts to include them in Copy Summary.'),
+    );
+
+    // 1. Add BCA Bank account (including invalid number client validation check)
+    await hostPage.getByRole('button', { name: 'Add account' }).click();
+    const addDialog = hostPage.getByRole('dialog', { name: 'Add account' });
+    await waitVisible(addDialog);
+    await assertNoHorizontalOverflow(hostPage);
+
+    await addDialog.getByRole('button', { name: 'BCA', exact: true }).click();
+    expect(await addDialog.locator('#pa-provider').inputValue()).toBe('BCA');
+
+    await addDialog.locator('#pa-number').fill('123@invalid!');
+    await waitVisible(
+      addDialog.getByText('Use letters, numbers, spaces, or - + ( ) . only.'),
+    );
+    expect(await addDialog.getByRole('button', { name: 'Save' }).isDisabled()).toBe(true);
+
+    await addDialog.locator('#pa-number').fill('1234567890');
+    await addDialog.locator('#pa-holder').fill('Budi Santoso');
+    await addDialog.locator('#pa-notes').fill('Free BI-FAST');
+    await addDialog.getByRole('button', { name: 'Save' }).click();
+
+    await addDialog.waitFor({ state: 'hidden', timeout: 5000 });
+    const bcaCheckbox = hostPage.getByRole('checkbox', { name: 'BCA 1234567890' });
+    await waitVisible(bcaCheckbox);
+    await expect.poll(() => bcaCheckbox.getAttribute('aria-checked')).toBe('true');
+    await waitVisible(hostPage.getByText('1 of 1 included in Copy Summary'));
+    await waitVisible(
+      hostPage.getByText('Using default accounts. Toggle any checkbox to customize this session.'),
+    );
+    await waitVisible(hostPage.getByText('Budi Santoso · Free BI-FAST'));
+
+    // 2. Add GoPay E-Wallet account (without note)
+    await hostPage.getByRole('button', { name: 'Add', exact: true }).click();
+    const addDialog2 = hostPage.getByRole('dialog', { name: 'Add account' });
+    await waitVisible(addDialog2);
+    await addDialog2.getByRole('tab', { name: 'E-Wallet', exact: true }).click();
+    await waitVisible(addDialog2.getByText('Phone / E-Wallet number *'));
+    await addDialog2.getByRole('button', { name: 'GoPay', exact: true }).click();
+    await addDialog2.locator('#pa-number').fill('0812-3456-7890');
+    await addDialog2.locator('#pa-holder').fill('Budi Santoso');
+    await addDialog2.getByRole('button', { name: 'Save' }).click();
+
+    await addDialog2.waitFor({ state: 'hidden', timeout: 5000 });
+    const gopayCheckbox = hostPage.getByRole('checkbox', { name: 'GoPay 0812-3456-7890' });
+    await waitVisible(gopayCheckbox);
+    await expect.poll(() => gopayCheckbox.getAttribute('aria-checked')).toBe('true');
+    await waitVisible(hostPage.getByText('2 of 2 included in Copy Summary'));
+
+    // Verify type pills and Default pills on both rows
+    const bcaRowText = await bcaCheckbox.locator('..').innerText();
+    expect(bcaRowText).toContain('BCA');
+    expect(bcaRowText).toContain('Bank');
+    expect(bcaRowText).toContain('Default');
+
+    const gopayRowText = await gopayCheckbox.locator('..').innerText();
+    expect(gopayRowText).toContain('GoPay');
+    expect(gopayRowText).toContain('E-Wallet');
+    expect(gopayRowText).toContain('Default');
+    expect(gopayRowText).toContain('0812-3456-7890');
+    await assertNoHorizontalOverflow(hostPage);
+
+    // 3. Verify Read-Only visitor STILL sees zero PII & zero network calls even after accounts exist
+    await playerPage.reload({ waitUntil: 'networkidle' });
+    await waitVisible(playerPage.getByText(/100[.,]000/));
+    const playerText = await playerPage.evaluate(() => document.body.innerText);
+    expect(playerText).not.toContain('1234567890');
+    expect(playerText).not.toContain('0812-3456-7890');
+    expect(playerText).not.toContain('Transfer accounts');
+    expect(playerPaymentRequests).toEqual([]);
+    const playerSummary = await readCopiedSummary(playerPage);
+    expect(playerSummary).not.toContain('Transfer to:');
+    expect(playerSummary).not.toContain('1234567890');
+
+    // 4. Verify Copy Summary output in EN & ID matches Section 7.4 exactly (order preserved, note omitted when empty)
+    const enSummary = await readCopiedSummary(hostPage);
+    const expectedEnBlock = [
+      '',
+      'Transfer to:',
+      '- BCA (Bank): 1234567890 — Budi Santoso (Free BI-FAST)',
+      '- GoPay (E-Wallet): 0812-3456-7890 — Budi Santoso',
+    ].join('\n');
+    expect(enSummary.endsWith(expectedEnBlock)).toBe(true);
+    expect(enSummary.indexOf('BCA (Bank)')).toBeLessThan(enSummary.indexOf('GoPay (E-Wallet)'));
+    expect(enSummary).not.toContain('0812-3456-7890 — Budi Santoso ()');
+
+    // Switch to ID locale
+    await hostPage.getByRole('button', { name: 'ID', exact: true }).click();
+    await waitVisible(hostPage.getByRole('heading', { name: 'Rekening transfer' }));
+    await waitVisible(hostPage.getByText('a.n. Budi Santoso · Free BI-FAST'));
+
+    const idSummary = await readCopiedSummary(hostPage);
+    const expectedIdBlock = [
+      '',
+      'Transfer ke:',
+      '- BCA (Bank): 1234567890 a.n. Budi Santoso (Free BI-FAST)',
+      '- GoPay (E-Wallet): 0812-3456-7890 a.n. Budi Santoso',
+    ].join('\n');
+    expect(idSummary.endsWith(expectedIdBlock)).toBe(true);
+    expect(idSummary.indexOf('BCA (Bank)')).toBeLessThan(idSummary.indexOf('GoPay (E-Wallet)'));
+
+    // Switch back to EN
+    await hostPage.getByRole('button', { name: 'EN', exact: true }).click();
+    await waitVisible(hostPage.getByRole('heading', { name: 'Transfer accounts' }));
+
+    // 5. Toggle selection down to explicit 0 selected, verify reload persistence, then re-select
+    await bcaCheckbox.click();
+    await expect.poll(() => bcaCheckbox.getAttribute('aria-checked')).toBe('false');
+    await waitVisible(hostPage.getByText('1 of 2 included in Copy Summary'));
+
+    await gopayCheckbox.click();
+    await expect.poll(() => gopayCheckbox.getAttribute('aria-checked')).toBe('false');
+    await waitVisible(hostPage.getByText('0 of 2 included in Copy Summary'));
+    await waitVisible(
+      hostPage.getByText('0 selected for this session — Copy Summary will omit transfer details.'),
+    );
+
+    const zeroSummary = await readCopiedSummary(hostPage);
+    expect(zeroSummary).not.toContain('Transfer to:');
+    expect(zeroSummary).not.toContain('1234567890');
+    expect(zeroSummary.endsWith('\n')).toBe(false);
+
+    // Reload and confirm explicit 0 selection persisted (did not fall back to defaults)
+    await hostPage.reload({ waitUntil: 'networkidle' });
+    await waitVisible(hostPage.getByText('0 of 2 included in Copy Summary'));
+    await expect
+      .poll(() => hostPage.getByRole('checkbox', { name: 'BCA 1234567890' }).getAttribute('aria-checked'))
+      .toBe('false');
+    await expect
+      .poll(() =>
+        hostPage.getByRole('checkbox', { name: 'GoPay 0812-3456-7890' }).getAttribute('aria-checked'),
+      )
+      .toBe('false');
+
+    // Re-select both accounts
+    await hostPage.getByRole('checkbox', { name: 'BCA 1234567890' }).click();
+    await expect
+      .poll(() => hostPage.getByRole('checkbox', { name: 'BCA 1234567890' }).getAttribute('aria-checked'))
+      .toBe('true');
+    await hostPage.getByRole('checkbox', { name: 'GoPay 0812-3456-7890' }).click();
+    await expect
+      .poll(() =>
+        hostPage.getByRole('checkbox', { name: 'GoPay 0812-3456-7890' }).getAttribute('aria-checked'),
+      )
+      .toBe('true');
+
+    // 6. Edit BCA account via ActionMenu
+    const bcaRowAfter = hostPage.getByRole('checkbox', { name: 'BCA 1234567890' }).locator('..');
+    const bcaMenuTrigger = bcaRowAfter.getByRole('button', { name: 'Account actions' });
+    await bcaMenuTrigger.click();
+    const bcaMenuId = await bcaMenuTrigger.getAttribute('aria-controls');
+    expect(bcaMenuId).toBeTruthy();
+    await hostPage.locator(`#${bcaMenuId}`).getByRole('menuitem', { name: 'Edit' }).click();
+    const editDialog = hostPage.getByRole('dialog', { name: 'Edit transfer account' });
+    await waitVisible(editDialog);
+    expect(await editDialog.locator('#pa-provider').inputValue()).toBe('BCA');
+    await editDialog.locator('#pa-holder').fill('Budi Treasury');
+    await editDialog.locator('#pa-notes').fill('BI-FAST OK');
+    await editDialog.getByRole('button', { name: 'Save' }).click();
+    await editDialog.waitFor({ state: 'hidden', timeout: 5000 });
+    await waitVisible(hostPage.getByText('Budi Treasury · BI-FAST OK'));
+
+    // 7. Delete GoPay account via ActionMenu + confirmation Sheet
+    const gopayRowAfter = hostPage
+      .getByRole('checkbox', { name: 'GoPay 0812-3456-7890' })
+      .locator('..');
+    const gopayMenuTrigger = gopayRowAfter.getByRole('button', { name: 'Account actions' });
+    await gopayMenuTrigger.click();
+    const gopayMenuId = await gopayMenuTrigger.getAttribute('aria-controls');
+    expect(gopayMenuId).toBeTruthy();
+    await hostPage.locator(`#${gopayMenuId}`).getByRole('menuitem', { name: 'Delete' }).click();
+    const deleteDialog = hostPage.getByRole('dialog', { name: 'Delete transfer account?' });
+    await waitVisible(deleteDialog);
+    expect(await deleteDialog.innerText()).toContain('GoPay · 0812-3456-7890');
+    await deleteDialog.getByRole('button', { name: 'Delete', exact: true }).click();
+    await deleteDialog.waitFor({ state: 'hidden', timeout: 5000 });
+    await waitVisible(hostPage.getByText('1 of 1 included in Copy Summary'));
+    await expect
+      .poll(() => hostPage.getByRole('checkbox', { name: 'GoPay 0812-3456-7890' }).count())
+      .toBe(0);
+
+    // 8. Reload page and confirm edited BCA + deleted GoPay persisted
+    await hostPage.reload({ waitUntil: 'networkidle' });
+    await waitVisible(hostPage.getByRole('checkbox', { name: 'BCA 1234567890' }));
+    await expect
+      .poll(() => hostPage.getByRole('checkbox', { name: 'BCA 1234567890' }).getAttribute('aria-checked'))
+      .toBe('true');
+    await waitVisible(hostPage.getByText('Budi Treasury · BI-FAST OK'));
+    await waitCount(hostPage.getByRole('checkbox', { name: 'GoPay 0812-3456-7890' }), 0);
+
+    // 9. Lock Host PIN -> verify transfer accounts disappear immediately (<1s) and zero PII in DOM
+    await hostPage.getByRole('button', { name: 'Host', exact: true }).click();
+    await hostPage.getByRole('alertdialog').getByRole('button', { name: 'Lock' }).click();
+    await expect
+      .poll(() => hostPage.getByRole('heading', { name: 'Transfer accounts' }).count(), {
+        timeout: 1000,
+      })
+      .toBe(0);
+    await expect.poll(() => hostPage.getByRole('checkbox').count(), { timeout: 1000 }).toBe(0);
+    const lockedDomText = await hostPage.evaluate(() => document.body.innerText);
+    expect(lockedDomText).not.toContain('1234567890');
+    expect(lockedDomText).not.toContain('Budi Treasury');
+
+    const lockedSummary = await readCopiedSummary(hostPage);
+    expect(lockedSummary).not.toContain('Transfer to:');
+    expect(lockedSummary).not.toContain('1234567890');
+    expect(lockedSummary.endsWith('\n')).toBe(false);
+
+    await assertNoHorizontalOverflow(hostPage);
+    expect(hostErrors).toEqual([]);
+    expect(playerErrors).toEqual([]);
+    expect(playerPaymentRequests).toEqual([]);
+  }, 60_000);
+});
