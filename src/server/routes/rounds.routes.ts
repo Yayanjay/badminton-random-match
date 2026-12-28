@@ -3,18 +3,26 @@ import {
   computeBusyPlayerIds,
   generateCourtMatch,
   generateFullSchedule,
+  generateMexicanoRound,
   generateNextRound,
 } from '../../shared/matchmaking/engine.js';
 import { applyPlayerSwap } from '../../shared/matchmaking/swap.js';
+import { computeMatchOutcome } from '../../shared/scoring/padel-tourney.js';
 import {
   AppError,
   type HistoricalRound,
   type MatchmakingConfig,
   type MatchmakingPlayer,
+  type PadelSocialConfig,
+  type PadelTournamentConfig,
   type RoundDto,
   type RoundStatus,
 } from '../../shared/types.js';
-import { validateSwapPlayers, validateUpdateMatchScore } from '../../shared/validation.js';
+import {
+  validateSwapPlayers,
+  validateTournamentScorePatch,
+  validateUpdateMatchScore,
+} from '../../shared/validation.js';
 import type { RoundsRepository } from '../repositories/rounds.repo.js';
 import type { SessionsRepository } from '../repositories/sessions.repo.js';
 import type { StatsRepository } from '../repositories/stats.repo.js';
@@ -50,6 +58,10 @@ function toHistoricalRound(r: RoundDto): HistoricalRound {
       courtNumber: m.courtNumber,
       teamA: m.teamA,
       teamB: m.teamB,
+      status: m.status,
+      teamAScore: m.teamAScore,
+      teamBScore: m.teamBScore,
+      scoreDetail: m.scoreDetail,
     })),
     bench: r.bench,
   };
@@ -104,6 +116,8 @@ export function createRoundsRoutes(deps: {
       skillBalancing: session.rules.skillBalancing,
       avoidRepeats: session.rules.avoidRepeats,
       fairBenchRotation: session.rules.fairBenchRotation,
+      scoringMode: session.scoringMode,
+      scoringConfig: session.scoringConfig,
     };
 
     if (session.scheduleMode === 'full_schedule') {
@@ -143,20 +157,30 @@ export function createRoundsRoutes(deps: {
       return c.json({ round: created[0], rounds: created }, 201);
     }
 
-    // round_by_round or americano: generate next round dynamically
+    // round_by_round, americano, or mexicano: generate next round dynamically
     const nextRoundNumber =
       existingRounds.length > 0
         ? Math.max(...existingRounds.map((r) => r.roundNumber)) + 1
         : 1;
 
-    const generated = generateNextRound({
-      sessionId,
-      roundNumber: nextRoundNumber,
-      reshuffleNonce: 0,
-      players: mmPlayers,
-      config: mmConfig,
-      priorRounds: existingRounds.map(toHistoricalRound),
-    });
+    const generated =
+      session.scheduleMode === 'mexicano'
+        ? generateMexicanoRound({
+            sessionId,
+            roundNumber: nextRoundNumber,
+            reshuffleNonce: 0,
+            players: mmPlayers,
+            config: mmConfig,
+            priorRounds: existingRounds.map(toHistoricalRound),
+          })
+        : generateNextRound({
+            sessionId,
+            roundNumber: nextRoundNumber,
+            reshuffleNonce: 0,
+            players: mmPlayers,
+            config: mmConfig,
+            priorRounds: existingRounds.map(toHistoricalRound),
+          });
 
     const created = await deps.roundsRepo.persistGeneratedRounds(
       sessionId,
@@ -252,6 +276,8 @@ export function createRoundsRoutes(deps: {
       skillBalancing: session.rules.skillBalancing,
       avoidRepeats: session.rules.avoidRepeats,
       fairBenchRotation: session.rules.fairBenchRotation,
+      scoringMode: session.scoringMode,
+      scoringConfig: session.scoringConfig,
     };
 
     const generated = generateCourtMatch({
@@ -333,6 +359,8 @@ export function createRoundsRoutes(deps: {
       skillBalancing: session.rules.skillBalancing,
       avoidRepeats: session.rules.avoidRepeats,
       fairBenchRotation: session.rules.fairBenchRotation,
+      scoringMode: session.scoringMode,
+      scoringConfig: session.scoringConfig,
     };
 
     const nextNonce = round.reshuffleNonce + 1;
@@ -357,14 +385,24 @@ export function createRoundsRoutes(deps: {
         .filter((r) => r.roundNumber < round.roundNumber)
         .map(toHistoricalRound);
 
-      generated = generateNextRound({
-        sessionId,
-        roundNumber: round.roundNumber,
-        reshuffleNonce: nextNonce,
-        players: mmPlayers,
-        config: mmConfig,
-        priorRounds,
-      });
+      generated =
+        session.scheduleMode === 'mexicano'
+          ? generateMexicanoRound({
+              sessionId,
+              roundNumber: round.roundNumber,
+              reshuffleNonce: nextNonce,
+              players: mmPlayers,
+              config: mmConfig,
+              priorRounds,
+            })
+          : generateNextRound({
+              sessionId,
+              roundNumber: round.roundNumber,
+              reshuffleNonce: nextNonce,
+              players: mmPlayers,
+              config: mmConfig,
+              priorRounds,
+            });
     }
 
     const updated = await deps.roundsRepo.replaceRoundAssignments(
@@ -470,42 +508,86 @@ export function createRoundsRoutes(deps: {
   // Host PATCH /api/matches/:matchId/score
   routes.patch('/matches/:matchId/score', deps.hostGuard, async (c) => {
     const matchId = c.req.param('matchId');
-    const input = validateUpdateMatchScore(await readJsonBody(c.req));
+    const rawBody = await readJsonBody(c.req);
 
     const ctx = await deps.roundsRepo.getMatchWithContext(matchId);
     if (!ctx) {
       throw new AppError(404, 'NOT_FOUND', 'Match not found.');
     }
 
-    if (ctx.scheduleMode === 'americano') {
-      const total = input.teamAScore + input.teamBScore;
-      if (!input.allowAmericanoOverride && total !== ctx.targetScore) {
+    let teamAScore: number;
+    let teamBScore: number;
+    let matchStatus: 'pending' | 'completed' = 'completed';
+    let scoreDetailJson: string | null = null;
+
+    if (ctx.scoringMode === 'padel_tournament') {
+      const tourneyConfig = ctx.scoringConfig as PadelTournamentConfig;
+      const detail = validateTournamentScorePatch(rawBody, tourneyConfig);
+      const outcome = computeMatchOutcome(detail, tourneyConfig);
+      teamAScore = outcome.summaryScoreA;
+      teamBScore = outcome.summaryScoreB;
+      matchStatus = outcome.isComplete ? 'completed' : 'pending';
+      scoreDetailJson = JSON.stringify(detail);
+    } else if (ctx.scoringMode === 'padel_social') {
+      const input = validateUpdateMatchScore(rawBody);
+      if (ctx.scheduleMode === 'americano' || ctx.scheduleMode === 'mexicano') {
+        const total = input.teamAScore + input.teamBScore;
+        if (!input.allowAmericanoOverride && total !== ctx.targetScore) {
+          throw new AppError(
+            400,
+            'VALIDATION_ERROR',
+            `Scores must add up to ${ctx.targetScore} (or set allowAmericanoOverride: true).`,
+            { expectedTotal: ctx.targetScore, actualTotal: total },
+          );
+        }
+      }
+      const socialConfig = ctx.scoringConfig as PadelSocialConfig;
+      if (input.teamAScore === input.teamBScore && !socialConfig.allowDraws) {
         throw new AppError(
           400,
           'VALIDATION_ERROR',
-          `Americano scores must add up to ${ctx.targetScore} (or set allowAmericanoOverride: true).`,
-          { expectedTotal: ctx.targetScore, actualTotal: total },
+          'Draws are not allowed in this session.',
         );
       }
-    } else if (input.teamAScore === input.teamBScore) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'Scores cannot be tied in standard badminton mode.',
-      );
+      teamAScore = input.teamAScore;
+      teamBScore = input.teamBScore;
+    } else {
+      // badminton_rally
+      const input = validateUpdateMatchScore(rawBody);
+      if (ctx.scheduleMode === 'americano' || ctx.scheduleMode === 'mexicano') {
+        const total = input.teamAScore + input.teamBScore;
+        if (!input.allowAmericanoOverride && total !== ctx.targetScore) {
+          throw new AppError(
+            400,
+            'VALIDATION_ERROR',
+            `Americano scores must add up to ${ctx.targetScore} (or set allowAmericanoOverride: true).`,
+            { expectedTotal: ctx.targetScore, actualTotal: total },
+          );
+        }
+      } else if (input.teamAScore === input.teamBScore) {
+        throw new AppError(
+          400,
+          'VALIDATION_ERROR',
+          'Scores cannot be tied in standard badminton mode.',
+        );
+      }
+      teamAScore = input.teamAScore;
+      teamBScore = input.teamBScore;
     }
 
-    const allCompleted = ctx.siblingMatches.every(
-      (m) => m.id === matchId || m.status === 'completed',
-    );
+    const allCompleted =
+      matchStatus === 'completed' &&
+      ctx.siblingMatches.every((m) => m.id === matchId || m.status === 'completed');
     const newRoundStatus: RoundStatus = allCompleted ? 'completed' : 'in_progress';
 
     const match = await deps.roundsRepo.saveMatchScore({
       matchId,
       roundId: ctx.roundId,
       sessionId: ctx.sessionId,
-      teamAScore: input.teamAScore,
-      teamBScore: input.teamBScore,
+      teamAScore,
+      teamBScore,
+      matchStatus,
+      scoreDetailJson,
       newRoundStatus,
       now: deps.nowIso(),
     });

@@ -596,7 +596,7 @@ describe('Auth, Security, Cost Splitter, Backup & Full REST API Integration', ()
       );
       const exported = (await exportRes.json()) as BackupEnvelopeV1;
       expect(exported.schemaVersion).toBe(1);
-      expect(exported.app).toBe('badminton-random-match');
+      expect(exported.app).toBe('courtmatch');
       expect(exported.data.clubs).toHaveLength(1);
       expect(exported.data.sessions).toHaveLength(2);
       expect(exported.data.sessionExpenses).toHaveLength(1);

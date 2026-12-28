@@ -46,13 +46,14 @@ export class BackupRepository {
       sessionPaymentAccounts,
     ] = await Promise.all([
       this.db.query<BackupClubRow>(
-        'SELECT id, name, default_currency, created_at, updated_at FROM clubs ORDER BY created_at ASC, id ASC',
+        'SELECT id, name, default_currency, default_sport, created_at, updated_at FROM clubs ORDER BY created_at ASC, id ASC',
       ),
       this.db.query<BackupPlayerRow>(
         'SELECT id, club_id, name, gender, skill_level, is_archived, created_at, updated_at FROM players ORDER BY created_at ASC, id ASC',
       ),
       this.db.query<BackupSessionRow>(
-        `SELECT id, club_id, title, status, format, gender_rule, schedule_mode,
+        `SELECT id, club_id, title, status, sport, format, gender_rule, schedule_mode,
+                is_mexicano, scoring_mode, scoring_config_json,
                 court_count, target_score, total_rounds,
                 skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
                 payment_accounts_customized,
@@ -70,7 +71,7 @@ export class BackupRepository {
       ),
       this.db.query<BackupMatchRow>(
         `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-                team_a_score, team_b_score, status, updated_at
+                team_a_score, team_b_score, score_detail_json, status, updated_at
          FROM matches ORDER BY round_id ASC, court_number ASC`,
       ),
       this.db.query<BackupRoundBenchRow>(
@@ -99,7 +100,7 @@ export class BackupRepository {
     return {
       schemaVersion: 1,
       exportedAt: nowIso,
-      app: 'badminton-random-match',
+      app: 'courtmatch',
       data: {
         clubs,
         players,
@@ -139,9 +140,16 @@ export class BackupRepository {
     // Forward FK order with strictly fixed allowlisted SQL and ? placeholders
     for (const c of data.clubs) {
       statements.push({
-        sql: `INSERT INTO clubs (id, name, default_currency, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?)`,
-        params: [c.id, c.name, c.default_currency, c.created_at, c.updated_at],
+        sql: `INSERT INTO clubs (id, name, default_currency, default_sport, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?)`,
+        params: [
+          c.id,
+          c.name,
+          c.default_currency,
+          c.default_sport ?? 'badminton',
+          c.created_at,
+          c.updated_at,
+        ],
       });
     }
 
@@ -163,22 +171,29 @@ export class BackupRepository {
     }
 
     for (const s of data.sessions) {
+      const dbScheduleMode = s.schedule_mode === 'mexicano' ? 'americano' : s.schedule_mode;
+      const isMexicano = s.schedule_mode === 'mexicano' ? 1 : (s.is_mexicano ?? 0);
       statements.push({
         sql: `INSERT INTO sessions (
-                id, club_id, title, status, format, gender_rule, schedule_mode,
+                id, club_id, title, status, sport, format, gender_rule, schedule_mode,
+                is_mexicano, scoring_mode, scoring_config_json,
                 court_count, target_score, total_rounds,
                 skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
                 payment_accounts_customized,
                 started_at, ended_at, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           s.id,
           s.club_id,
           s.title,
           s.status,
+          s.sport ?? 'badminton',
           s.format,
           s.gender_rule,
-          s.schedule_mode,
+          dbScheduleMode,
+          isMexicano,
+          s.scoring_mode ?? 'badminton_rally',
+          s.scoring_config_json ?? '{}',
           s.court_count,
           s.target_score,
           s.total_rounds,
@@ -239,8 +254,8 @@ export class BackupRepository {
         sql: `INSERT INTO matches (
                 id, round_id, court_number,
                 team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-                team_a_score, team_b_score, status, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                team_a_score, team_b_score, score_detail_json, status, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           m.id,
           m.round_id,
@@ -251,6 +266,7 @@ export class BackupRepository {
           m.team_b_p2_id,
           m.team_a_score,
           m.team_b_score,
+          m.score_detail_json ?? null,
           m.status,
           m.updated_at,
         ],

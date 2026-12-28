@@ -1,13 +1,79 @@
 export type Gender = 'M' | 'F';
+export type Sport = 'badminton' | 'padel';
 export type SessionStatus = 'active' | 'completed';
 export type SessionFormat = 'doubles' | 'singles';
 export type GenderRule = 'any' | 'mixed' | 'mens' | 'womens';
-export type ScheduleMode = 'round_by_round' | 'full_schedule' | 'americano';
+export type ScheduleMode = 'round_by_round' | 'full_schedule' | 'americano' | 'mexicano';
+export type ScoringMode = 'badminton_rally' | 'padel_social' | 'padel_tournament';
+export type PadelDeuceRule = 'golden_point' | 'advantage';
+export type PadelMatchFormat = 'one_set' | 'short_set' | 'best_of_3';
 export type SessionPlayerStatus = 'active' | 'resting' | 'left';
 export type RoundStatus = 'pending' | 'in_progress' | 'completed';
 export type MatchStatus = 'pending' | 'completed';
 export type ShuttlecockMode = 'unit' | 'tube';
 export type PaymentAccountType = 'bank' | 'ewallet';
+
+// --- Multi-Sport Scoring Configs & Tournament Detail ---
+
+export interface BadmintonRallyConfig {
+  // Uses session.targetScore (default 21; presets 15, 21, 30)
+}
+
+export interface PadelSocialConfig {
+  allowDraws: boolean;
+  autoComplement: boolean;
+}
+
+export interface PadelTournamentConfig {
+  matchFormat: PadelMatchFormat;
+  deuceRule: PadelDeuceRule;
+  superTiebreakSet3: boolean;
+}
+
+export type ScoringConfig =
+  | BadmintonRallyConfig
+  | PadelSocialConfig
+  | PadelTournamentConfig;
+
+export interface TournamentSetScore {
+  setNumber: 1 | 2 | 3;
+  gamesA: number;
+  gamesB: number;
+  tiebreakA: number | null;
+  tiebreakB: number | null;
+  isSuperTiebreak: boolean;
+  isComplete: boolean;
+  winner: 'A' | 'B' | null;
+}
+
+export type PadelPointDisplay = '0' | '15' | '30' | '40' | 'AD';
+
+export interface TournamentGameState {
+  isTiebreak: boolean;
+  isSuperTiebreak: boolean;
+  pointsA: number;
+  pointsB: number;
+  displayA: string;
+  displayB: string;
+}
+
+export interface TournamentScoreDetail {
+  version: 1;
+  entryMode: 'live' | 'quick';
+  sets: TournamentSetScore[];
+  currentGame: TournamentGameState | null;
+  isComplete: boolean;
+  winner: 'A' | 'B' | null;
+  pointHistory?: Array<'A' | 'B'>;
+}
+
+export interface QuickSetInput {
+  gamesA: number;
+  gamesB: number;
+  tiebreakA?: number | null;
+  tiebreakB?: number | null;
+  isSuperTiebreak?: boolean;
+}
 
 export type ErrorCode =
   | 'INVALID_PIN'
@@ -72,6 +138,7 @@ export interface ClubDto {
   id: string;
   name: string;
   defaultCurrency: string;
+  defaultSport: Sport;
   activePlayerCount?: number;
   createdAt: string;
   updatedAt: string;
@@ -91,11 +158,13 @@ export interface PlayerDto {
 export interface CreateClubInput {
   name: string;
   defaultCurrency?: string;
+  defaultSport?: Sport;
 }
 
 export interface UpdateClubInput {
   name?: string;
   defaultCurrency?: string;
+  defaultSport?: Sport;
 }
 
 export interface CreatePlayerInput {
@@ -123,10 +192,13 @@ export interface SessionDto {
   id: string;
   clubId: string | null;
   title: string;
+  sport: Sport;
   status: SessionStatus;
   format: SessionFormat;
   genderRule: GenderRule;
   scheduleMode: ScheduleMode;
+  scoringMode: ScoringMode;
+  scoringConfig: ScoringConfig;
   courtCount: number;
   targetScore: number;
   totalRounds: number | null;
@@ -176,6 +248,7 @@ export interface MatchDto {
   teamB: string[];
   teamAScore: number | null;
   teamBScore: number | null;
+  scoreDetail: TournamentScoreDetail | null;
   status: MatchStatus;
   updatedAt: string;
 }
@@ -201,10 +274,17 @@ export interface SessionLeaderboardEntry {
   gamesPlayed: number;
   wins: number;
   losses: number;
+  draws: number;
   pointsFor: number;
   pointsAgainst: number;
   pointDiff: number;
   americanoPoints: number;
+  setsWon?: number;
+  setsLost?: number;
+  setDiff?: number;
+  gamesWon?: number;
+  gamesLost?: number;
+  gameDiff?: number;
 }
 
 export interface AllTimeLeaderboardEntry {
@@ -217,11 +297,18 @@ export interface AllTimeLeaderboardEntry {
   games: number;
   wins: number;
   losses: number;
+  draws: number;
   winPct: number;
   pointsFor: number;
   pointsAgainst: number;
   pointDiff: number;
   americanoPoints: number;
+  setsWon?: number;
+  setsLost?: number;
+  setDiff?: number;
+  gamesWon?: number;
+  gamesLost?: number;
+  gameDiff?: number;
 }
 
 // --- Expenses ---
@@ -369,9 +456,12 @@ export interface SessionPlayerSeedInput {
 export interface CreateSessionInput {
   clubId?: string | null;
   title: string;
+  sport?: Sport;
   format: SessionFormat;
   genderRule?: GenderRule;
   scheduleMode: ScheduleMode;
+  scoringMode?: ScoringMode;
+  scoringConfig?: ScoringConfig;
   courtCount: number;
   targetScore?: number;
   totalRounds?: number | null;
@@ -415,8 +505,10 @@ export interface SwapPlayersInput {
 }
 
 export interface UpdateMatchScoreInput {
-  teamAScore: number;
-  teamBScore: number;
+  teamAScore?: number;
+  teamBScore?: number;
+  scoreDetail?: TournamentScoreDetail;
+  quickSets?: QuickSetInput[];
   allowAmericanoOverride?: boolean;
 }
 
@@ -435,6 +527,8 @@ export interface MatchmakingConfig {
   format: SessionFormat;
   genderRule: GenderRule;
   scheduleMode: ScheduleMode;
+  scoringMode?: ScoringMode;
+  scoringConfig?: ScoringConfig;
   courtCount: number;
   skillBalancing: boolean;
   avoidRepeats: boolean;
@@ -445,6 +539,10 @@ export interface HistoricalMatch {
   courtNumber: number;
   teamA: string[];
   teamB: string[];
+  status?: MatchStatus;
+  teamAScore?: number | null;
+  teamBScore?: number | null;
+  scoreDetail?: TournamentScoreDetail | null;
 }
 
 export interface HistoricalRound {
@@ -473,6 +571,7 @@ export interface BackupClubRow {
   id: string;
   name: string;
   default_currency: string;
+  default_sport?: Sport;
   created_at: string;
   updated_at: string;
 }
@@ -492,10 +591,14 @@ export interface BackupSessionRow {
   id: string;
   club_id: string | null;
   title: string;
+  sport?: Sport;
   status: SessionStatus;
   format: SessionFormat;
   gender_rule: GenderRule;
   schedule_mode: ScheduleMode;
+  is_mexicano?: 0 | 1;
+  scoring_mode?: ScoringMode;
+  scoring_config_json?: string;
   court_count: number;
   target_score: number;
   total_rounds: number | null;
@@ -544,6 +647,7 @@ export interface BackupMatchRow {
   team_b_p2_id: string | null;
   team_a_score: number | null;
   team_b_score: number | null;
+  score_detail_json?: string | null;
   status: MatchStatus;
   updated_at: string;
 }
@@ -611,6 +715,6 @@ export interface BackupDataV1 {
 export interface BackupEnvelopeV1 {
   schemaVersion: 1;
   exportedAt: string;
-  app: 'badminton-random-match';
+  app: 'courtmatch' | 'badminton-random-match';
   data: BackupDataV1;
 }

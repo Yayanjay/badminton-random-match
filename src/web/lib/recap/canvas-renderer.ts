@@ -8,6 +8,7 @@ import {
 } from '$shared/recap/types';
 
 export interface RecapRenderLabels {
+  sportPillLabel: string;
   formatLabel: string;
   vibeTitle: string;
   vibeSubtitle: string;
@@ -18,6 +19,10 @@ export interface RecapRenderLabels {
   americanoPtsLabel: string;
   diffLabel: string;
   avgLabel: string;
+  setsRecordLabel: string;
+  setDiffLabel: string;
+  gamesRecordLabel: string;
+  gameDiffLabel: string;
   bestDuoLabel: string;
   clutchLabel: string;
   biggestWinLabel: string;
@@ -163,6 +168,47 @@ function drawShuttleIcon(
   ctx.restore();
 }
 
+function drawPadelBallIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  size: number,
+  color: string,
+) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(2.5, size * 0.1);
+  const r = size * 0.42;
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Padel/tennis seam arcs
+  ctx.beginPath();
+  ctx.arc(-r * 0.72, 0, r * 0.65, -Math.PI * 0.36, Math.PI * 0.36);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(r * 0.72, 0, r * 0.65, Math.PI * 0.64, Math.PI * 1.36);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawSportMark(
+  ctx: CanvasRenderingContext2D,
+  sport: PlayerSessionRecap['sport'],
+  cx: number,
+  cy: number,
+  size: number,
+  color: string,
+) {
+  if (sport === 'padel') {
+    drawPadelBallIcon(ctx, cx, cy, size, color);
+  } else {
+    drawShuttleIcon(ctx, cx, cy, size, color);
+  }
+}
+
 function formatDiff(diff: number): string {
   if (diff > 0) return `+${diff}`;
   if (diff < 0) return `−${Math.abs(diff)}`;
@@ -190,9 +236,21 @@ function formatRecord(recap: PlayerSessionRecap, locale: 'id' | 'en'): string {
   const l = locale === 'id' ? 'K' : 'L';
   const d = locale === 'id' ? 'S' : 'D';
   if (recap.draws > 0) {
-    return `${recap.wins}${w}–${recap.losses}${l}–${recap.draws}${d}`;
+    return `${recap.wins}${w}–${recap.draws}${d}–${recap.losses}${l}`;
   }
   return `${recap.wins}${w}–${recap.losses}${l}`;
+}
+
+function formatCompactRecord(recap: PlayerSessionRecap): string {
+  if (recap.draws > 0) {
+    return `${recap.wins}–${recap.draws}–${recap.losses}`;
+  }
+  return `${recap.wins}–${recap.losses}`;
+}
+
+function formatMatchChip(m: RecapMatchItem, isTourney: boolean): string {
+  const score = m.setScoreLabel ?? `${m.pointsFor}-${m.pointsAgainst}`;
+  return isTourney ? `${m.outcome} ${score}` : score;
 }
 
 function buildMetaLine(
@@ -200,7 +258,11 @@ function buildMetaLine(
   labels: RecapRenderLabels,
   locale: 'id' | 'en',
 ): string {
-  const parts = [formatShortDate(recap.sessionDateIso, locale), labels.formatLabel.toUpperCase()];
+  const parts = [
+    labels.sportPillLabel,
+    formatShortDate(recap.sessionDateIso, locale),
+    labels.formatLabel.toUpperCase(),
+  ];
   if (recap.durationMinutes !== null) {
     parts.push(`${recap.durationMinutes}M`);
   }
@@ -212,6 +274,7 @@ function getHighlightParts(
   labels: RecapRenderLabels,
   locale: 'id' | 'en',
 ): { kicker: string; value: string; isFallback?: boolean } {
+  const isTourney = recap.scoringMode === 'padel_tournament';
   if (recap.bestPartner) {
     return {
       kicker: labels.bestDuoLabel,
@@ -221,13 +284,26 @@ function getHighlightParts(
   if (recap.clutchestWin) {
     return {
       kicker: labels.clutchLabel,
-      value: `${recap.clutchestWin.pointsFor}–${recap.clutchestWin.pointsAgainst}`,
+      value:
+        recap.clutchestWin.scoreLabel ??
+        `${recap.clutchestWin.pointsFor}–${recap.clutchestWin.pointsAgainst}`,
     };
   }
   if (recap.biggestWin) {
     return {
       kicker: labels.biggestWinLabel,
-      value: `${recap.biggestWin.pointsFor}–${recap.biggestWin.pointsAgainst} (+${recap.biggestWin.margin})`,
+      value: recap.biggestWin.scoreLabel
+        ? `${recap.biggestWin.scoreLabel} (+${recap.biggestWin.margin})`
+        : `${recap.biggestWin.pointsFor}–${recap.biggestWin.pointsAgainst} (+${recap.biggestWin.margin})`,
+    };
+  }
+  if (isTourney) {
+    const gw = recap.gamesWon ?? 0;
+    const gl = recap.gamesLost ?? 0;
+    const gd = recap.gameDiff ?? 0;
+    return {
+      kicker: labels.gamesRecordLabel,
+      value: `${gw}–${gl} (${formatDiff(gd)})`,
     };
   }
   return {
@@ -279,7 +355,8 @@ function renderNoirVolt(
   const padX = 76;
   const contentW = W - padX * 2;
   const neon = '#CCFF00';
-  const isAmericano = recap.americanoPoints !== null;
+  const isTourney = recap.scoringMode === 'padel_tournament';
+  const isAmericano = !isTourney && recap.americanoPoints !== null;
 
   if (!isOverlay) {
     ctx.fillStyle = '#06080B';
@@ -466,17 +543,27 @@ function renderNoirVolt(
   ctx.fillStyle = ruleGrad;
   ctx.fillRect(padX, statsY, contentW, 3);
 
-  const cols = isAmericano
+  const cols = isTourney
     ? [
-        { k: labels.recordLabel, v: formatRecord(recap, options.locale), accent: false },
-        { k: labels.winRateLabel, v: `${recap.winRatePct}%`, accent: false },
-        { k: labels.diffLabel, v: formatDiff(recap.pointDiff), accent: true },
+        { k: labels.setsRecordLabel, v: `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`, accent: false },
+        { k: labels.setDiffLabel, v: formatDiff(recap.setDiff ?? 0), accent: true },
+        {
+          k: labels.gamesRecordLabel,
+          v: `${recap.gamesWon ?? 0}–${recap.gamesLost ?? 0}`,
+          accent: false,
+        },
       ]
-    : [
-        { k: labels.recordLabel, v: formatRecord(recap, options.locale), accent: false },
-        { k: labels.pointsLabel, v: String(recap.pointsFor), accent: false },
-        { k: labels.diffLabel, v: formatDiff(recap.pointDiff), accent: true },
-      ];
+    : isAmericano
+      ? [
+          { k: labels.recordLabel, v: formatRecord(recap, options.locale), accent: false },
+          { k: labels.winRateLabel, v: `${recap.winRatePct}%`, accent: false },
+          { k: labels.diffLabel, v: formatDiff(recap.pointDiff), accent: true },
+        ]
+      : [
+          { k: labels.recordLabel, v: formatRecord(recap, options.locale), accent: false },
+          { k: labels.pointsLabel, v: String(recap.pointsFor), accent: false },
+          { k: labels.diffLabel, v: formatDiff(recap.pointDiff), accent: true },
+        ];
 
   const colW = contentW / 3;
   setSoftShadow(ctx, isOverlay, 'rgba(0,0,0,0.78)', 18, 4);
@@ -505,7 +592,7 @@ function renderNoirVolt(
     const count = recentMatches.length;
     const barW = Math.min(168, (contentW - gap * (count - 1)) / count);
     const maxScore = Math.max(
-      21,
+      isTourney ? 6 : 21,
       ...recentMatches.map((m) => Math.max(m.pointsFor, m.pointsAgainst)),
     );
 
@@ -527,12 +614,12 @@ function renderNoirVolt(
       ctx.fill();
 
       setSoftShadow(ctx, isOverlay, 'rgba(0,0,0,0.8)', 12, 3);
-      setFont(ctx, 700, 26);
+      setFont(ctx, 700, isTourney ? 22 : 26);
       ctx.fillStyle =
         m.outcome === 'W' ? '#FFFFFF' : 'rgba(255,255,255,0.62)';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(`${m.pointsFor}-${m.pointsAgainst}`, bx + barW / 2, barsY + maxBarH + 14);
+      ctx.fillText(formatMatchChip(m, isTourney), bx + barW / 2, barsY + maxBarH + 14);
     }
     ctx.restore();
   }
@@ -560,7 +647,7 @@ function renderNoirVolt(
 
   ctx.textAlign = 'right';
   ctx.fillStyle = isOverlay ? 'rgba(204,255,0,0.9)' : 'rgba(255,255,255,0.45)';
-  ctx.fillText('BADMINTON RANDOM MATCH', W - padX, footY);
+  ctx.fillText('CourtMatch', W - padX, footY);
   ctx.restore();
 }
 
@@ -576,7 +663,8 @@ function renderBlazeHeat(
   const isOverlay = options.background === 'overlay';
   const padX = 80;
   const contentW = W - padX * 2;
-  const isAmericano = recap.americanoPoints !== null;
+  const isTourney = recap.scoringMode === 'padel_tournament';
+  const isAmericano = !isTourney && recap.americanoPoints !== null;
 
   if (!isOverlay) {
     const bg = ctx.createLinearGradient(0, 0, W * 0.7, H);
@@ -614,31 +702,39 @@ function renderBlazeHeat(
   ctx.save();
   setSoftShadow(ctx, isOverlay, 'rgba(0,0,0,0.65)', 16, 4);
   if (isOverlay) {
-    // Blaze square icon mark + BRM RECAP
+    // Blaze square icon mark + session title + sport pill
     const markGrad = ctx.createLinearGradient(padX, 224, padX + 52, 276);
     markGrad.addColorStop(0, '#FF1E00');
     markGrad.addColorStop(1, '#FF8C00');
     roundRectPath(ctx, padX, 224, 52, 52, 12);
     ctx.fillStyle = markGrad;
     ctx.fill();
-    drawShuttleIcon(ctx, padX + 26, 250, 30, '#FFFFFF');
+    drawSportMark(ctx, recap.sport, padX + 26, 250, 30, '#FFFFFF');
 
-    setFont(ctx, 800, 28);
+    setFont(ctx, 800, 26);
     ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(fitCanvasText(ctx, recap.sessionTitle.toUpperCase(), 540), padX + 70, 251);
+    ctx.fillText(fitCanvasText(ctx, recap.sessionTitle.toUpperCase(), 500), padX + 70, 240);
+
+    setFont(ctx, 700, 20);
+    ctx.fillStyle = 'rgba(255,255,255,0.82)';
+    ctx.fillText(labels.sportPillLabel, padX + 70, 268);
 
     setFont(ctx, 700, 24);
     ctx.fillStyle = 'rgba(255,255,255,0.88)';
     ctx.textAlign = 'right';
-    ctx.fillText(formatShortDate(recap.sessionDateIso, options.locale), W - padX, 251);
+    ctx.fillText('CourtMatch', W - padX, 251);
   } else {
-    setFont(ctx, 800, 30);
+    setFont(ctx, 800, 28);
     ctx.fillStyle = 'rgba(255,255,255,0.92)';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(fitCanvasText(ctx, recap.sessionTitle.toUpperCase(), 640), padX, 252);
+    ctx.fillText(fitCanvasText(ctx, recap.sessionTitle.toUpperCase(), 620), padX, 242);
+
+    setFont(ctx, 700, 21);
+    ctx.fillStyle = 'rgba(255,244,230,0.86)';
+    ctx.fillText(labels.sportPillLabel, padX, 274);
 
     if (recap.rank !== null) {
       const rankStr = `#${String(recap.rank).padStart(2, '0')} / ${recap.totalRankedPlayers}`;
@@ -698,17 +794,27 @@ function renderBlazeHeat(
     ctx.fillStyle = barGrad;
     ctx.fill();
 
-    const rows = isAmericano
+    const rows = isTourney
       ? [
-          { k: labels.americanoPtsLabel, v: String(recap.americanoPoints), hot: true },
-          { k: labels.matchesLabel, v: formatRecord(recap, options.locale), hot: false },
-          { k: labels.diffLabel, v: formatDiff(recap.pointDiff), hot: false },
-        ]
-      : [
           { k: labels.winRateLabel, v: `${recap.winRatePct}%`, hot: true },
-          { k: labels.matchesLabel, v: formatRecord(recap, options.locale), hot: false },
-          { k: labels.diffLabel, v: formatDiff(recap.pointDiff), hot: false },
-        ];
+          { k: labels.setsRecordLabel, v: `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`, hot: false },
+          {
+            k: labels.gamesRecordLabel,
+            v: `${recap.gamesWon ?? 0}–${recap.gamesLost ?? 0} (${formatDiff(recap.gameDiff ?? 0)})`,
+            hot: false,
+          },
+        ]
+      : isAmericano
+        ? [
+            { k: labels.americanoPtsLabel, v: String(recap.americanoPoints), hot: true },
+            { k: labels.matchesLabel, v: formatRecord(recap, options.locale), hot: false },
+            { k: labels.diffLabel, v: formatDiff(recap.pointDiff), hot: false },
+          ]
+        : [
+            { k: labels.winRateLabel, v: `${recap.winRatePct}%`, hot: true },
+            { k: labels.matchesLabel, v: formatRecord(recap, options.locale), hot: false },
+            { k: labels.diffLabel, v: formatDiff(recap.pointDiff), hot: false },
+          ];
 
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
@@ -720,7 +826,7 @@ function renderBlazeHeat(
       ctx.textBaseline = 'middle';
       ctx.fillText(row.k.toUpperCase(), padX + 42, ry);
 
-      setFont(ctx, 800, 88);
+      setFont(ctx, 800, row.v.length > 9 ? 54 : 88);
       ctx.textAlign = 'right';
       if (row.hot) {
         const hotGrad = ctx.createLinearGradient(W - padX - 240, ry, W - padX, ry);
@@ -776,20 +882,31 @@ function renderBlazeHeat(
 
     setFont(ctx, 700, 30);
     ctx.fillStyle = 'rgba(255,244,230,0.9)';
-    const subLine = isAmericano
-      ? `${labels.americanoPtsLabel.toUpperCase()} · ${formatRecord(recap, options.locale)} · ${recap.winRatePct}%`
-      : `${labels.winRateLabel.toUpperCase()} · ${formatRecord(recap, options.locale)} · ${recap.pointsFor} PTS`;
-    ctx.fillText(subLine, padX, 858);
+    const subLine = isTourney
+      ? `${labels.winRateLabel.toUpperCase()} · ${formatRecord(recap, options.locale)} · ${labels.setsRecordLabel.toUpperCase()} ${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`
+      : isAmericano
+        ? `${labels.americanoPtsLabel.toUpperCase()} · ${formatRecord(recap, options.locale)} · ${recap.winRatePct}%`
+        : `${labels.winRateLabel.toUpperCase()} · ${formatRecord(recap, options.locale)} · ${recap.pointsFor} PTS`;
+    ctx.fillText(fitCanvasText(ctx, subLine, contentW), padX, 858);
 
     // Hairline + 3-col grid
     ctx.fillStyle = 'rgba(255,255,255,0.32)';
     ctx.fillRect(padX, 984, contentW, 2.5);
 
-    const grid = [
-      { k: labels.matchesLabel, v: String(recap.gamesPlayed) },
-      { k: labels.diffLabel, v: formatDiff(recap.pointDiff) },
-      { k: labels.avgLabel, v: recap.avgPointsPerMatch.toFixed(1) },
-    ];
+    const grid = isTourney
+      ? [
+          { k: labels.setsRecordLabel, v: `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}` },
+          { k: labels.setDiffLabel, v: formatDiff(recap.setDiff ?? 0) },
+          {
+            k: labels.gamesRecordLabel,
+            v: `${recap.gamesWon ?? 0}–${recap.gamesLost ?? 0}`,
+          },
+        ]
+      : [
+          { k: labels.matchesLabel, v: String(recap.gamesPlayed) },
+          { k: labels.diffLabel, v: formatDiff(recap.pointDiff) },
+          { k: labels.avgLabel, v: recap.avgPointsPerMatch.toFixed(1) },
+        ];
     const colW = contentW / 3;
     for (let i = 0; i < grid.length; i++) {
       const g = grid[i]!;
@@ -835,7 +952,7 @@ function renderBlazeHeat(
 
     setFont(ctx, 800, 24);
     ctx.fillStyle = 'rgba(255,255,255,0.75)';
-    ctx.fillText('BADMINTON RANDOM MATCH', W / 2, 1612);
+    ctx.fillText('CourtMatch', W / 2, 1612);
     ctx.restore();
   }
 }
@@ -886,7 +1003,8 @@ function renderAquaGlass(
   const isOverlay = options.background === 'overlay';
   const padX = 64;
   const contentW = W - padX * 2;
-  const isAmericano = recap.americanoPoints !== null;
+  const isTourney = recap.scoringMode === 'padel_tournament';
+  const isAmericano = !isTourney && recap.americanoPoints !== null;
 
   if (!isOverlay) {
     // Deep refractive ocean poster mesh + glowing orbs
@@ -931,7 +1049,7 @@ function renderAquaGlass(
 
   // Top floating glass pill (y: 224)
   ctx.save();
-  const topPillText = `${recap.sessionTitle}  ·  ${labels.formatLabel}${recap.durationMinutes ? `  ·  ${recap.durationMinutes}m` : ''}`;
+  const topPillText = `${labels.sportPillLabel}  ·  ${recap.sessionTitle}${recap.durationMinutes ? `  ·  ${recap.durationMinutes}m` : ''}`;
   setFont(ctx, 700, 28);
   const pillMaxW = isOverlay ? contentW : contentW - 220;
   const pillLabel = fitCanvasText(ctx, topPillText, pillMaxW - 56);
@@ -962,14 +1080,18 @@ function renderAquaGlass(
     ctx.textBaseline = 'top';
     ctx.fillText(labels.officialCardLabel.toUpperCase(), padX + 16, 470);
 
-    const bigNum = isAmericano ? String(recap.americanoPoints) : String(recap.pointsFor);
-    setFont(ctx, 800, 178);
+    const bigNum = isTourney
+      ? `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`
+      : isAmericano
+        ? String(recap.americanoPoints)
+        : String(recap.pointsFor);
+    setFont(ctx, 800, isTourney ? 156 : 178);
     ctx.fillStyle = 'rgba(255,255,255,0.95)';
     ctx.fillText(bigNum, padX + 10, 514);
     const bw = ctx.measureText(bigNum).width;
-    setFont(ctx, 700, 54);
+    setFont(ctx, 700, 48);
     ctx.fillStyle = 'rgba(255,255,255,0.72)';
-    ctx.fillText('PTS', padX + 24 + bw, 622);
+    ctx.fillText(isTourney ? 'SETS' : 'PTS', padX + 24 + bw, 616);
 
     ctx.textAlign = 'right';
     setFont(ctx, 700, 30);
@@ -1029,17 +1151,26 @@ function renderAquaGlass(
   ctx.fillRect(innerX, trioY, innerW, 2);
   ctx.fillRect(innerX, trioY + trioH, innerW, 2);
 
-  const trio = isAmericano
+  const trio = isTourney
     ? [
-        { v: String(recap.americanoPoints), k: labels.americanoPtsLabel },
-        { v: `${recap.wins}–${recap.losses}`, k: labels.recordLabel },
-        { v: formatDiff(recap.pointDiff), k: labels.diffLabel },
-      ]
-    : [
         { v: `${recap.winRatePct}%`, k: labels.winRateLabel },
-        { v: `${recap.wins}–${recap.losses}`, k: labels.recordLabel },
-        { v: formatDiff(recap.pointDiff), k: labels.diffLabel },
-      ];
+        { v: `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`, k: labels.setsRecordLabel },
+        {
+          v: `${recap.gamesWon ?? 0}–${recap.gamesLost ?? 0}`,
+          k: `${labels.gamesRecordLabel} (${formatDiff(recap.gameDiff ?? 0)})`,
+        },
+      ]
+    : isAmericano
+      ? [
+          { v: String(recap.americanoPoints), k: labels.americanoPtsLabel },
+          { v: formatCompactRecord(recap), k: labels.recordLabel },
+          { v: formatDiff(recap.pointDiff), k: labels.diffLabel },
+        ]
+      : [
+          { v: `${recap.winRatePct}%`, k: labels.winRateLabel },
+          { v: formatCompactRecord(recap), k: labels.recordLabel },
+          { v: formatDiff(recap.pointDiff), k: labels.diffLabel },
+        ];
 
   const colW = innerW / 3;
   for (let i = 0; i < trio.length; i++) {
@@ -1051,16 +1182,16 @@ function renderAquaGlass(
     }
     const textX = i === 0 ? cx : cx + 28;
     setSoftShadow(ctx, true, 'rgba(4,16,32,0.3)', 14, 4);
-    setFont(ctx, 800, 74);
+    setFont(ctx, 800, item.v.length > 5 ? 60 : 74);
     ctx.fillStyle = '#FFFFFF';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(item.v, textX, trioY + 28);
+    ctx.fillText(fitCanvasText(ctx, item.v, colW - 34), textX, trioY + 28);
 
     setSoftShadow(ctx, false);
-    setFont(ctx, 700, 24);
+    setFont(ctx, 700, 22);
     ctx.fillStyle = 'rgba(255,255,255,0.8)';
-    ctx.fillText(item.k.toUpperCase(), textX, trioY + 116);
+    ctx.fillText(fitCanvasText(ctx, item.k.toUpperCase(), colW - 34), textX, trioY + 116);
   }
   ctx.restore();
 
@@ -1121,11 +1252,11 @@ function renderAquaGlass(
   ctx.fillStyle = 'rgba(255,255,255,0.86)';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(fitCanvasText(ctx, labels.vibeSubtitle, innerW - 140), innerX, footY + 6);
+  ctx.fillText(fitCanvasText(ctx, labels.vibeSubtitle, innerW - 210), innerX, footY + 6);
   ctx.textAlign = 'right';
-  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
   setFont(ctx, 800, 24);
-  ctx.fillText('BRM', innerX + innerW, footY + 6);
+  ctx.fillText('CourtMatch', innerX + innerW, footY + 6);
   ctx.restore();
 }
 
@@ -1190,7 +1321,8 @@ function renderBroadcastCard(
   labels: RecapRenderLabels,
 ) {
   const isOverlay = options.background === 'overlay';
-  const isAmericano = recap.americanoPoints !== null;
+  const isTourney = recap.scoringMode === 'padel_tournament';
+  const isAmericano = !isTourney && recap.americanoPoints !== null;
 
   if (isOverlay) {
     // OVERLAY: Top-right dark broadcast chip + crisp Broadcast Lower-Third Score Card
@@ -1199,7 +1331,7 @@ function renderBroadcastCard(
 
     // Top-right session broadcast bug (y: 224)
     ctx.save();
-    const bugText = `${recap.sessionTitle.toUpperCase()} · ${formatShortDate(recap.sessionDateIso, options.locale)}`;
+    const bugText = `${labels.sportPillLabel} · ${recap.sessionTitle.toUpperCase()} · CourtMatch`;
     setFont(ctx, 800, 24);
     const bugLabel = fitCanvasText(ctx, bugText, cardW - 60);
     const bugW = ctx.measureText(bugLabel).width + 48;
@@ -1245,7 +1377,7 @@ function renderBroadcastCard(
 
     // Header text left
     const tagText = recap.clutchestWin
-      ? `${labels.vibeTitle.toUpperCase()} · ${labels.clutchLabel.toUpperCase()} ${recap.clutchestWin.pointsFor}–${recap.clutchestWin.pointsAgainst}`
+      ? `${labels.vibeTitle.toUpperCase()} · ${labels.clutchLabel.toUpperCase()} ${recap.clutchestWin.scoreLabel ?? `${recap.clutchestWin.pointsFor}–${recap.clutchestWin.pointsAgainst}`}`
       : labels.vibeTitle.toUpperCase();
     setFont(ctx, 800, 24);
     ctx.fillStyle = '#93C5FD';
@@ -1297,9 +1429,9 @@ function renderBroadcastCard(
       ctx.textBaseline = 'top';
       ctx.fillText(`M${m.matchNumber}`, center, scoreY + 34);
 
-      setFont(ctx, 800, shown.length >= 5 ? 36 : 42);
+      setFont(ctx, 800, shown.length >= 5 ? (isTourney ? 30 : 36) : 40);
       ctx.fillStyle = m.outcome === 'W' ? '#0B0F17' : '#94A3B8';
-      ctx.fillText(`${m.pointsFor}–${m.pointsAgainst}`, center, scoreY + 76);
+      ctx.fillText(formatMatchChip(m, isTourney), center, scoreY + 76);
 
       roundRectPath(ctx, center - 28, scoreY + 144, 56, 10, 5);
       ctx.fillStyle =
@@ -1316,31 +1448,42 @@ function renderBroadcastCard(
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(padX, botY, cardW, cardY + cardH - botY);
 
-    const botCols = isAmericano
+    const botCols = isTourney
       ? [
-          { k: labels.americanoPtsLabel, v: String(recap.americanoPoints), blue: true },
-          { k: labels.recordLabel, v: formatRecord(recap, options.locale), blue: false },
-          { k: labels.diffLabel, v: formatDiff(recap.pointDiff), blue: false },
-        ]
-      : [
           { k: labels.winRateLabel, v: `${recap.winRatePct}%`, blue: false },
-          { k: labels.recordLabel, v: formatRecord(recap, options.locale), blue: false },
-          { k: labels.diffLabel, v: formatDiff(recap.pointDiff), blue: true },
-        ];
+          { k: labels.setsRecordLabel, v: `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`, blue: false },
+          { k: labels.setDiffLabel, v: formatDiff(recap.setDiff ?? 0), blue: true },
+          {
+            k: labels.gamesRecordLabel,
+            v: `${recap.gamesWon ?? 0}–${recap.gamesLost ?? 0} (${formatDiff(recap.gameDiff ?? 0)})`,
+            blue: false,
+          },
+        ]
+      : isAmericano
+        ? [
+            { k: labels.americanoPtsLabel, v: String(recap.americanoPoints), blue: true },
+            { k: labels.recordLabel, v: formatRecord(recap, options.locale), blue: false },
+            { k: labels.diffLabel, v: formatDiff(recap.pointDiff), blue: false },
+          ]
+        : [
+            { k: labels.winRateLabel, v: `${recap.winRatePct}%`, blue: false },
+            { k: labels.recordLabel, v: formatRecord(recap, options.locale), blue: false },
+            { k: labels.diffLabel, v: formatDiff(recap.pointDiff), blue: true },
+          ];
 
-    const bColW = (cardW - 84) / 3;
+    const bColW = (cardW - 84) / botCols.length;
     for (let i = 0; i < botCols.length; i++) {
       const bc = botCols[i]!;
       const bx = padX + 42 + i * bColW;
-      setFont(ctx, 700, 22);
+      setFont(ctx, 700, 20);
       ctx.fillStyle = '#64748B';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillText(bc.k.toUpperCase(), bx, botY + 38);
+      ctx.fillText(fitCanvasText(ctx, bc.k.toUpperCase(), bColW - 14), bx, botY + 38);
 
-      setFont(ctx, 800, 54);
+      setFont(ctx, 800, botCols.length === 4 ? (bc.v.length > 8 ? 32 : 44) : 54);
       ctx.fillStyle = bc.blue ? '#2563EB' : '#0B0F17';
-      ctx.fillText(bc.v, bx, botY + 76);
+      ctx.fillText(fitCanvasText(ctx, bc.v, bColW - 14), bx, botY + 76);
     }
 
     ctx.restore();
@@ -1411,47 +1554,68 @@ function renderBroadcastCard(
   ctx.fillRect(padX, 428, contentW, 5);
 
   // 3-Column Hero Stats Row (y: 468..670)
-  const heroCols = isAmericano
+  const heroCols = isTourney
     ? [
-        {
-          k: labels.americanoPtsLabel,
-          v: String(recap.americanoPoints),
-          s: formatRecord(recap, options.locale),
-          blue: true,
-        },
         {
           k: labels.winRateLabel,
           v: `${recap.winRatePct}%`,
-          s: `${recap.gamesPlayed} ${labels.matchesLabel.toLowerCase()}`,
+          s: formatRecord(recap, options.locale),
           blue: false,
         },
         {
-          k: labels.diffLabel,
-          v: formatDiff(recap.pointDiff),
-          s: `${recap.avgPointsPerMatch.toFixed(1)} ${labels.perGameLabel}`,
+          k: labels.setsRecordLabel,
+          v: `${recap.setsWon ?? 0}–${recap.setsLost ?? 0}`,
+          s: `${labels.setDiffLabel} ${formatDiff(recap.setDiff ?? 0)}`,
+          blue: true,
+        },
+        {
+          k: labels.gamesRecordLabel,
+          v: `${recap.gamesWon ?? 0}–${recap.gamesLost ?? 0}`,
+          s: `${labels.gameDiffLabel} ${formatDiff(recap.gameDiff ?? 0)}`,
           blue: false,
         },
       ]
-    : [
-        {
-          k: labels.winRateLabel,
-          v: `${recap.winRatePct}%`,
-          s: formatRecord(recap, options.locale),
-          blue: false,
-        },
-        {
-          k: labels.diffLabel,
-          v: formatDiff(recap.pointDiff),
-          s: `${recap.pointsFor} ${labels.pointsLabel.toLowerCase()}`,
-          blue: true,
-        },
-        {
-          k: labels.avgLabel,
-          v: recap.avgPointsPerMatch.toFixed(1),
-          s: labels.perGameLabel,
-          blue: false,
-        },
-      ];
+    : isAmericano
+      ? [
+          {
+            k: labels.americanoPtsLabel,
+            v: String(recap.americanoPoints),
+            s: formatRecord(recap, options.locale),
+            blue: true,
+          },
+          {
+            k: labels.winRateLabel,
+            v: `${recap.winRatePct}%`,
+            s: `${recap.gamesPlayed} ${labels.matchesLabel.toLowerCase()}`,
+            blue: false,
+          },
+          {
+            k: labels.diffLabel,
+            v: formatDiff(recap.pointDiff),
+            s: `${recap.avgPointsPerMatch.toFixed(1)} ${labels.perGameLabel}`,
+            blue: false,
+          },
+        ]
+      : [
+          {
+            k: labels.winRateLabel,
+            v: `${recap.winRatePct}%`,
+            s: formatRecord(recap, options.locale),
+            blue: false,
+          },
+          {
+            k: labels.diffLabel,
+            v: formatDiff(recap.pointDiff),
+            s: `${recap.pointsFor} ${labels.pointsLabel.toLowerCase()}`,
+            blue: true,
+          },
+          {
+            k: labels.avgLabel,
+            v: recap.avgPointsPerMatch.toFixed(1),
+            s: labels.perGameLabel,
+            blue: false,
+          },
+        ];
 
   const hColW = contentW / 3;
   for (let i = 0; i < heroCols.length; i++) {
@@ -1521,7 +1685,11 @@ function renderBroadcastCard(
 
     setFont(ctx, 800, 34);
     ctx.fillStyle = '#0B0F17';
-    ctx.fillText(`${m.pointsFor} – ${m.pointsAgainst}`, padX + 430, midY);
+    ctx.fillText(
+      m.setScoreLabel ?? `${m.pointsFor} – ${m.pointsAgainst}`,
+      padX + 430,
+      midY,
+    );
 
     // Result badge right
     const isClutch = m.outcome === 'W' && m.margin >= 1 && m.margin <= 2;
@@ -1600,7 +1768,7 @@ function renderBroadcastCard(
   ctx.textAlign = 'left';
   ctx.fillText(fitCanvasText(ctx, labels.vibeSubtitle, 620), padX, footTop + 124);
   ctx.textAlign = 'right';
-  ctx.fillText('BADMINTON RANDOM MATCH', W - padX, footTop + 124);
+  ctx.fillText('CourtMatch', W - padX, footTop + 124);
   ctx.restore();
 }
 

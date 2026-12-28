@@ -10,15 +10,24 @@
     options: SegmentOption[];
     value: string;
     onchange: (val: string) => void;
+    ariaLabel?: string;
     class?: string;
     compact?: boolean;
   }
 
-  let { options, value, onchange, class: className = '', compact = false }: Props = $props();
+  let {
+    options,
+    value,
+    onchange,
+    ariaLabel,
+    class: className = '',
+    compact = false,
+  }: Props = $props();
 </script>
 
 <div
   role="tablist"
+  aria-label={ariaLabel}
   class={cn(
     'inline-flex w-full items-center gap-1 rounded-md bg-muted p-1',
     compact ? 'w-auto' : '',

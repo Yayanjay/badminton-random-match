@@ -2,6 +2,7 @@ import { Hono, type MiddlewareHandler } from 'hono';
 import {
   computeBusyPlayerIds,
   generateFullSchedule,
+  generateMexicanoRound,
   generateNextRound,
 } from '../../shared/matchmaking/engine.js';
 import {
@@ -18,6 +19,7 @@ import {
   type SessionStatus,
 } from '../../shared/types.js';
 import {
+  parseSportFilterQuery,
   validateAddSessionPlayer,
   validateCreateSession,
   validateUpdateSession,
@@ -173,6 +175,7 @@ export function createSessionsRoutes(deps: {
     }
 
     const clubId = c.req.query('clubId') || undefined;
+    const sport = parseSportFilterQuery(c.req.query('sport'));
 
     const rawLimit = c.req.query('limit');
     let limit = 20;
@@ -198,7 +201,7 @@ export function createSessionsRoutes(deps: {
       offset = parsed;
     }
 
-    const result = await deps.sessionsRepo.listSessions({ status, clubId, limit, offset });
+    const result = await deps.sessionsRepo.listSessions({ status, clubId, sport, limit, offset });
     return c.json(result, 200);
   });
 
@@ -268,16 +271,26 @@ export function createSessionsRoutes(deps: {
 
   // Host POST /api/sessions
   routes.post('/sessions', deps.hostGuard, async (c) => {
-    const input = validateCreateSession(await readJsonBody(c.req));
-
-    if (input.clubId) {
-      const club = await deps.clubsRepo.getClubById(input.clubId);
+    const rawBody = await readJsonBody(c.req);
+    let defaultSport: 'badminton' | 'padel' | undefined;
+    if (
+      typeof rawBody === 'object' &&
+      rawBody !== null &&
+      !Array.isArray(rawBody) &&
+      typeof (rawBody as Record<string, unknown>).clubId === 'string' &&
+      ((rawBody as Record<string, unknown>).clubId as string).trim().length > 0
+    ) {
+      const clubId = ((rawBody as Record<string, unknown>).clubId as string).trim();
+      const club = await deps.clubsRepo.getClubById(clubId);
       if (!club) {
         throw new AppError(400, 'VALIDATION_ERROR', 'Specified clubId does not exist.', {
           field: 'clubId',
         });
       }
+      defaultSport = club.defaultSport;
     }
+
+    const input = validateCreateSession(rawBody, { defaultSport });
 
     const linkedIds = input.players
       .map((p) => p.playerId)
@@ -313,15 +326,18 @@ export function createSessionsRoutes(deps: {
     });
 
     const sessionId = crypto.randomUUID();
+    const isDynamicPointsMode =
+      input.scheduleMode === 'americano' || input.scheduleMode === 'mexicano';
     const mmConfig: MatchmakingConfig = {
       format: input.format,
       genderRule: input.genderRule ?? 'any',
       scheduleMode: input.scheduleMode,
       courtCount: input.courtCount,
       skillBalancing: input.skillBalancing ?? true,
-      avoidRepeats: input.scheduleMode === 'americano' ? true : (input.avoidRepeats ?? true),
-      fairBenchRotation:
-        input.scheduleMode === 'americano' ? true : (input.fairBenchRotation ?? true),
+      avoidRepeats: isDynamicPointsMode ? true : (input.avoidRepeats ?? true),
+      fairBenchRotation: isDynamicPointsMode ? true : (input.fairBenchRotation ?? true),
+      scoringMode: input.scoringMode,
+      scoringConfig: input.scoringConfig,
     };
 
     const mmPlayers: MatchmakingPlayer[] = resolvedPlayers.map((p) => ({
@@ -361,16 +377,25 @@ export function createSessionsRoutes(deps: {
         warnings: firstRound.warnings.filter((w) => w.courtNumber === match.courtNumber),
       }));
     } else if (input.generateFirstRound) {
-      initialRounds = [
-        generateNextRound({
-          sessionId,
-          roundNumber: 1,
-          reshuffleNonce: 0,
-          players: mmPlayers,
-          config: mmConfig,
-          priorRounds: [],
-        }),
-      ];
+      const firstRound =
+        input.scheduleMode === 'mexicano'
+          ? generateMexicanoRound({
+              sessionId,
+              roundNumber: 1,
+              reshuffleNonce: 0,
+              players: mmPlayers,
+              config: mmConfig,
+              priorRounds: [],
+            })
+          : generateNextRound({
+              sessionId,
+              roundNumber: 1,
+              reshuffleNonce: 0,
+              players: mmPlayers,
+              config: mmConfig,
+              priorRounds: [],
+            });
+      initialRounds = [firstRound];
     }
 
     await deps.sessionsRepo.createSession({

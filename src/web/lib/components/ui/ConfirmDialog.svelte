@@ -7,6 +7,7 @@
     title: string;
     description?: string;
     confirmLabel?: string;
+    cancelLabel?: string;
     destructive?: boolean;
     busy?: boolean;
     onConfirm: () => void;
@@ -18,6 +19,7 @@
     title,
     description = '',
     confirmLabel = '',
+    cancelLabel = '',
     destructive = false,
     busy = false,
     onConfirm,
@@ -55,7 +57,7 @@
       {/if}
       <div class="mt-5 flex items-center justify-end gap-2">
         <Button variant="outline" size="sm" disabled={busy} onclick={onCancel}>
-          {t('common.cancel')}
+          {cancelLabel || t('common.cancel')}
         </Button>
         <Button
           variant={destructive ? 'destructive' : 'default'}

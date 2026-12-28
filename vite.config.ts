@@ -10,10 +10,10 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['icon.svg'],
       manifest: {
-        name: 'Badminton Random Match',
-        short_name: 'Badminton Match',
+        name: 'CourtMatch',
+        short_name: 'CourtMatch',
         description:
-          'Open-source, zero-telemetry badminton mabar matchmaker, live scoreboard, and cost splitter.',
+          'CourtMatch — Badminton & Padel matchmaker, live scoreboard, leaderboard, and cost splitter.',
         theme_color: '#2563EB',
         background_color: '#F5F7FB',
         display: 'standalone',

@@ -4,6 +4,12 @@ import { MAX_BACKUP_BYTES, validateBackupEnvelope } from '../../shared/validatio
 import { readBoundedBody } from '../http/body-limit.js';
 import type { BackupRepository } from '../repositories/backup.repo.js';
 
+const noStore: MiddlewareHandler = async (c, next) => {
+  c.header('Cache-Control', 'no-store');
+  await next();
+  c.header('Cache-Control', 'no-store');
+};
+
 export function createBackupRoutes(deps: {
   backupRepo: BackupRepository;
   hostGuard: MiddlewareHandler;
@@ -12,7 +18,7 @@ export function createBackupRoutes(deps: {
   const routes = new Hono();
 
   // Host GET /api/backup/export
-  routes.get('/backup/export', deps.hostGuard, async (c) => {
+  routes.get('/backup/export', noStore, deps.hostGuard, async (c) => {
     const nowIso = deps.nowIso();
     const datePart = nowIso.slice(0, 10);
     const envelope = await deps.backupRepo.exportBackup(nowIso);
@@ -23,7 +29,7 @@ export function createBackupRoutes(deps: {
   });
 
   // Host POST /api/backup/import
-  routes.post('/backup/import', deps.hostGuard, async (c) => {
+  routes.post('/backup/import', noStore, deps.hostGuard, async (c) => {
     // SEC-03: Fast-reject oversized Content-Length and stream-read with immediate
     // reader cancellation once cumulative bytes exceed MAX_BACKUP_BYTES (5 MB).
     const rawBytes = await readBoundedBody(
@@ -43,6 +49,7 @@ export function createBackupRoutes(deps: {
     const validated = validateBackupEnvelope(parsed);
     const counts = await deps.backupRepo.importBackupAtomic(validated);
 
+    c.header('Cache-Control', 'no-store');
     return c.json({ ok: true, counts }, 200);
   });
 

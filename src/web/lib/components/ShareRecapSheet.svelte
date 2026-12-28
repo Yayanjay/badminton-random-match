@@ -52,15 +52,22 @@
   const playerOptions = $derived.by(() => {
     if (!snapshot) return [];
     const winSuffix = i18n.locale === 'id' ? 'M' : 'W';
+    const drawSuffix = i18n.locale === 'id' ? 'S' : 'D';
     const lossSuffix = i18n.locale === 'id' ? 'K' : 'L';
-    const isAmericano = snapshot.session.scheduleMode === 'americano';
+    const isPointsMode =
+      (snapshot.session.scheduleMode === 'americano' ||
+        snapshot.session.scheduleMode === 'mexicano') &&
+      snapshot.session.scoringMode !== 'padel_tournament';
     return eligiblePlayers.map((row, idx) => {
       const rank = computePlayerSessionRecap(snapshot, row.sessionPlayerId)?.rank ?? idx + 1;
-      const record = `${row.wins}${winSuffix}–${row.losses}${lossSuffix}`;
+      const record =
+        row.draws > 0
+          ? `${row.wins}${winSuffix}–${row.draws}${drawSuffix}–${row.losses}${lossSuffix}`
+          : `${row.wins}${winSuffix}–${row.losses}${lossSuffix}`;
       return {
         value: row.sessionPlayerId,
         label: row.displayName,
-        meta: isAmericano
+        meta: isPointsMode
           ? `#${rank} · ${row.americanoPoints} pts · ${record}`
           : `#${rank} · ${record}`,
       };
@@ -92,6 +99,15 @@
     locale: i18n.locale,
   });
 
+  const sportPillKey = $derived.by(() => {
+    if (!recap) return 'recap.pill.badminton';
+    if (recap.sport === 'badminton') return 'recap.pill.badminton';
+    if (recap.scoringMode === 'padel_tournament') return 'recap.pill.padel_tourney';
+    if (recap.scheduleMode === 'americano') return 'recap.pill.padel_americano';
+    if (recap.scheduleMode === 'mexicano') return 'recap.pill.padel_mexicano';
+    return 'recap.pill.padel_social';
+  });
+
   const renderLabels = $derived.by<RecapRenderLabels>(() => {
     const vibeKeys = getVibeI18nKeys(recap?.vibeKey ?? null);
     const total = recap?.totalRankedPlayers ?? 0;
@@ -101,6 +117,7 @@
         : null;
 
     return {
+      sportPillLabel: t(sportPillKey),
       formatLabel: recap ? t(`format.${recap.format}`) : '',
       vibeTitle: t(vibeKeys.titleKey),
       vibeSubtitle: t(vibeKeys.subKey),
@@ -111,6 +128,10 @@
       americanoPtsLabel: t('recap.stat.americano_pts'),
       diffLabel: t('recap.stat.diff'),
       avgLabel: t('recap.stat.avg'),
+      setsRecordLabel: t('recap.stat.sets_record'),
+      setDiffLabel: t('recap.stat.set_diff'),
+      gamesRecordLabel: t('recap.stat.games_record'),
+      gameDiffLabel: t('recap.stat.game_diff'),
       bestDuoLabel: t('recap.stat.best_duo'),
       clutchLabel: t('recap.stat.clutch_win'),
       biggestWinLabel: t('recap.stat.biggest_win'),
@@ -217,6 +238,8 @@
             data-testid="recap-preview-canvas"
             data-style={styleId}
             data-background={backgroundMode}
+            data-sport={recap.sport}
+            data-pill={renderLabels.sportPillLabel}
             class="h-full w-full object-contain"
           ></canvas>
         </div>

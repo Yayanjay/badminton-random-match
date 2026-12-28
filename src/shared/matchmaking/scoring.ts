@@ -80,14 +80,15 @@ export function scoreCourt(
     cost += PENALTY_WEIGHTS.GENDER_VIOLATION;
   }
 
-  const avoidRepeats = config.scheduleMode === 'americano' ? true : config.avoidRepeats;
+  const isRotatingPointsMode =
+    config.scheduleMode === 'americano' || config.scheduleMode === 'mexicano';
+  const avoidRepeats = isRotatingPointsMode ? true : config.avoidRepeats;
 
   // 2. Partner repeat penalties (Doubles only)
   if (config.format === 'doubles' && avoidRepeats) {
-    const partnerWeight =
-      config.scheduleMode === 'americano'
-        ? PENALTY_WEIGHTS.HISTORICAL_REPEAT_PARTNER_AMERICANO
-        : PENALTY_WEIGHTS.HISTORICAL_REPEAT_PARTNER_STANDARD;
+    const partnerWeight = isRotatingPointsMode
+      ? PENALTY_WEIGHTS.HISTORICAL_REPEAT_PARTNER_AMERICANO
+      : PENALTY_WEIGHTS.HISTORICAL_REPEAT_PARTNER_STANDARD;
 
     if (teamA.length === 2) {
       const keyA = pairKey(teamA[0].id, teamA[1].id);

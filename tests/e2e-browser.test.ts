@@ -9,6 +9,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 
+function launchChromium(): Promise<Browser> {
+  const executablePath = fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined;
+  return chromium.launch({
+    ...(executablePath ? { executablePath } : {}),
+    headless: true,
+    args: ['--no-sandbox'],
+  });
+}
+
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -120,11 +129,7 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
       hostPin: '246810',
     });
 
-    browser = await chromium.launch({
-      executablePath: CHROME_PATH,
-      headless: true,
-      args: ['--no-sandbox'],
-    });
+    browser = await launchChromium();
 
     hostCtx = await browser.newContext({
       viewport: { width: 375, height: 667 },
@@ -361,7 +366,7 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
       playerPage.waitForEvent('download'),
       playerPage.getByRole('button', { name: 'Save PNG' }).click(),
     ]);
-    expect(pngDownload.suggestedFilename()).toMatch(/^brm-recap-.*-broadcast_card-overlay\.png$/);
+    expect(pngDownload.suggestedFilename()).toMatch(/^courtmatch-recap-.*-broadcast_card-overlay\.png$/);
     const pngPath = path.join(tmpDir, pngDownload.suggestedFilename());
     await pngDownload.saveAs(pngPath);
     const pngBytes = fs.readFileSync(pngPath);
@@ -381,6 +386,7 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
     await download.saveAs(backupPath);
     const exportedJson = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
     expect(exportedJson.schemaVersion).toBe(1);
+    expect(exportedJson.app).toBe('courtmatch');
 
     // Malformed import -> rejected cleanly without corrupting data
     const badBackupPath = path.join(tmpDir, 'bad-backup.json');
@@ -389,8 +395,20 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
     await fileInput.setInputFiles(badBackupPath);
     await waitVisible(hostPage.getByText(/invalid|nothing was changed|schema/i));
 
-    // Valid import round-trip
+    // Direct import of exported app: 'courtmatch' backup through the UI
     await fileInput.setInputFiles(backupPath);
+    await waitVisible(hostPage.getByRole('button', { name: 'Replace all data' }));
+    await hostPage.getByRole('button', { name: 'Replace all data' }).click();
+    await hostPage.getByRole('alertdialog').getByRole('button', { name: 'Replace all data' }).click();
+    await waitVisible(hostPage.getByText(/restored|imported|success/i));
+
+    // Legacy app: 'badminton-random-match' backup still imports cleanly through the UI
+    const legacyBackupPath = path.join(tmpDir, 'legacy-backup.json');
+    fs.writeFileSync(
+      legacyBackupPath,
+      JSON.stringify({ ...exportedJson, app: 'badminton-random-match' }),
+    );
+    await fileInput.setInputFiles(legacyBackupPath);
     await waitVisible(hostPage.getByRole('button', { name: 'Replace all data' }));
     await hostPage.getByRole('button', { name: 'Replace all data' }).click();
     await hostPage.getByRole('alertdialog').getByRole('button', { name: 'Replace all data' }).click();
@@ -495,11 +513,7 @@ describe('Playwright 375px Host-Only Payment Accounts & Copy Summary E2E (ZAY-57
       hostPin: '357911',
     });
 
-    browser = await chromium.launch({
-      executablePath: CHROME_PATH,
-      headless: true,
-      args: ['--no-sandbox'],
-    });
+    browser = await launchChromium();
 
     hostCtx = await browser.newContext({
       viewport: { width: 375, height: 667 },
@@ -909,11 +923,7 @@ describe('Playwright 375px Public /leaderboard/:clubId Option B — Share Recap 
       hostPin: '468246',
     });
 
-    browser = await chromium.launch({
-      executablePath: CHROME_PATH,
-      headless: true,
-      args: ['--no-sandbox'],
-    });
+    browser = await launchChromium();
 
     hostCtx = await browser.newContext({
       viewport: { width: 375, height: 667 },
@@ -1250,4 +1260,529 @@ describe('Playwright 375px Public /leaderboard/:clubId Option B — Share Recap 
     expect(visitorPaymentRequests).toEqual([]);
     expect(visitorErrors).toEqual([]);
   }, 60_000);
+});
+
+
+describe('Playwright 375px/360px CourtMatch Multi-Sport & Padel E2E (ZAY-68)', () => {
+  let browser: Browser;
+  let serverProc: ChildProcess | null = null;
+  let tmpDir: string;
+  let baseUrl: string;
+  let hostCtx: BrowserContext;
+  let playerCtx: BrowserContext;
+  let hostPage: Page;
+  let playerPage: Page;
+  const hostErrors: string[] = [];
+  const playerErrors: string[] = [];
+  const playerPaymentRequests: string[] = [];
+
+  async function assertNoHorizontalOverflow(page: Page, widths: number[] = [375, 360]) {
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 667 });
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(overflow, `horizontal overflow at ${width}px`).toBe(false);
+    }
+    await page.setViewportSize({ width: 375, height: 667 });
+  }
+
+  async function readCopiedSummary(page: Page): Promise<string> {
+    await page.getByRole('button', { name: 'Copy summary' }).click();
+    const fallbackArea = page.locator('textarea[readonly]');
+    if (await fallbackArea.isVisible({ timeout: 400 }).catch(() => false)) {
+      const value = await fallbackArea.inputValue();
+      await page.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+      return value;
+    }
+    return page.evaluate(() => navigator.clipboard.readText());
+  }
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-e2e-padel-'));
+    const port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = await startCompiledServer({
+      port,
+      dbPath: path.join(tmpDir, 'e2e-padel.sqlite'),
+      hostPin: '579135',
+    });
+
+    browser = await launchChromium();
+
+    hostCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+      acceptDownloads: true,
+    });
+    playerCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+      acceptDownloads: true,
+    });
+
+    await hostCtx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+    await playerCtx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+
+    hostPage = await hostCtx.newPage();
+    playerPage = await playerCtx.newPage();
+
+    hostPage.on('pageerror', (err) => hostErrors.push(`pageerror: ${err.message}`));
+    hostPage.on('console', (msg) => {
+      if (msg.type() === 'error') hostErrors.push(`console.error: ${msg.text()}`);
+    });
+    playerPage.on('pageerror', (err) => playerErrors.push(`pageerror: ${err.message}`));
+    playerPage.on('console', (msg) => {
+      if (msg.type() === 'error') playerErrors.push(`console.error: ${msg.text()}`);
+    });
+    playerPage.on('request', (req) => {
+      if (req.url().includes('payment-accounts')) {
+        playerPaymentRequests.push(`${req.method()} ${req.url()}`);
+      }
+    });
+  }, 30_000);
+
+  afterAll(async () => {
+    await hostCtx?.close().catch(() => {});
+    await playerCtx?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await stopServer(serverProc);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('verifies CourtMatch rebrand, Padel club/wizard, Social Mexicano, Tournament Bo3, Padel Cost Splitter, Sport Filters & ShareRecap at 375px/360px', async () => {
+    // 1. CourtMatch rebrand: <title>, TopBar wordmark, zero horizontal overflow, no image in TopBar
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    expect(await hostPage.title()).toBe('CourtMatch — Badminton & Padel');
+    await waitVisible(hostPage.locator('header h1', { hasText: 'CourtMatch' }));
+    expect(await hostPage.locator('header img').count()).toBe(0);
+    await assertNoHorizontalOverflow(hostPage, [375, 360]);
+
+    // Unlock Host PIN
+    await hostPage.getByRole('button', { name: 'Read only' }).click();
+    await enterPinInModal(hostPage, '579135');
+    await waitVisible(hostPage.getByRole('button', { name: 'Host' }));
+
+    // 2. Club defaultSport (Padel) creation + edit + helper note
+    await hostPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Players' })
+      .click();
+    await hostPage.getByRole('button', { name: 'New club' }).click();
+    const clubDialog = hostPage.getByRole('dialog', { name: 'New club' });
+    await waitVisible(clubDialog);
+    await clubDialog.locator('#club-form-name').fill('Dpro Padel Club');
+    await waitVisible(
+      clubDialog.getByText('Default for new sessions. Existing sessions keep their sport.'),
+    );
+    await clubDialog
+      .getByRole('tablist', { name: 'Main sport' })
+      .getByRole('tab', { name: 'Padel', exact: true })
+      .click();
+    await clubDialog.getByRole('button', { name: 'Save' }).click();
+    await clubDialog.waitFor({ state: 'hidden', timeout: 5000 });
+    await waitVisible(hostPage.getByText('Dpro Padel Club'));
+
+    // Edit club -> verify Padel preselected + helper note, toggle to Badminton & back to Padel
+    const clubActionsBtn = hostPage.getByRole('button', { name: 'Club actions' });
+    await clubActionsBtn.click();
+    const clubMenuId = await clubActionsBtn.getAttribute('aria-controls');
+    expect(clubMenuId).toBeTruthy();
+    await hostPage.locator(`#${clubMenuId}`).getByRole('menuitem', { name: 'Edit club' }).click();
+    const editClubDialog = hostPage.getByRole('dialog', { name: 'Edit club' });
+    await waitVisible(editClubDialog);
+    expect(
+      await editClubDialog
+        .getByRole('tablist', { name: 'Main sport' })
+        .getByRole('tab', { name: 'Padel', exact: true })
+        .getAttribute('aria-selected'),
+    ).toBe('true');
+    await waitVisible(
+      editClubDialog.getByText('Default for new sessions. Existing sessions keep their sport.'),
+    );
+    await editClubDialog
+      .getByRole('tablist', { name: 'Main sport' })
+      .getByRole('tab', { name: 'Badminton', exact: true })
+      .click();
+    await editClubDialog.getByRole('button', { name: 'Save' }).click();
+    await editClubDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    await clubActionsBtn.click();
+    const clubMenuId2 = await clubActionsBtn.getAttribute('aria-controls');
+    await hostPage.locator(`#${clubMenuId2}`).getByRole('menuitem', { name: 'Edit club' }).click();
+    await waitVisible(editClubDialog);
+    expect(
+      await editClubDialog
+        .getByRole('tablist', { name: 'Main sport' })
+        .getByRole('tab', { name: 'Badminton', exact: true })
+        .getAttribute('aria-selected'),
+    ).toBe('true');
+    await editClubDialog
+      .getByRole('tablist', { name: 'Main sport' })
+      .getByRole('tab', { name: 'Padel', exact: true })
+      .click();
+    await editClubDialog.getByRole('button', { name: 'Save' }).click();
+    await editClubDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Bulk add 4 Padel players
+    await hostPage.getByRole('button', { name: 'Add player' }).click();
+    const addPlayerDialog = hostPage.getByRole('dialog', { name: 'Add player' });
+    await addPlayerDialog.getByRole('tab', { name: 'Paste many names' }).click();
+    await addPlayerDialog.locator('textarea').fill('Raka\nBudi\nCandra\nDodi');
+    await addPlayerDialog.getByRole('button', { name: 'Save' }).click();
+    await addPlayerDialog.waitFor({ state: 'hidden', timeout: 5000 });
+    await waitVisible(hostPage.getByText('Raka'));
+
+    // Capture clubId via API for later public /leaderboard/:clubId verification
+    const padelClubId = await hostPage.evaluate(async () => {
+      const res = await fetch('/api/clubs');
+      const data = (await res.json()) as { clubs: { id: string; name: string }[] };
+      return data.clubs.find((c) => c.name === 'Dpro Padel Club')!.id;
+    });
+
+    // 3. New Session Wizard: preselected Padel, sport switch resets + toast, Singles + Mexicano guard
+    await hostPage.getByRole('tab', { name: 'New session' }).click();
+    await hostPage.getByRole('button', { name: 'Select all' }).click();
+    await hostPage.getByRole('button', { name: 'Next' }).click();
+
+    const sportTabs = hostPage.getByRole('tablist', { name: 'Sport' });
+    await waitVisible(sportTabs);
+    expect(
+      await sportTabs.getByRole('tab', { name: 'Padel', exact: true }).getAttribute('aria-selected'),
+    ).toBe('true');
+
+    // Switch Padel -> Badminton -> verify toast & Badminton default
+    await sportTabs.getByRole('tab', { name: 'Badminton', exact: true }).click();
+    await waitVisible(hostPage.getByText('Rules updated for Badminton.'));
+
+    // Switch Badminton -> Padel -> verify toast & Padel defaults
+    await sportTabs.getByRole('tab', { name: 'Padel', exact: true }).click();
+    await waitVisible(hostPage.getByText('Rules updated for Padel.'));
+
+    // Select Mexicano, then switch Format -> Singles -> auto-revert + disabled Mexicano card
+    await hostPage.getByRole('button', { name: /Mexicano/ }).click();
+    await hostPage
+      .getByRole('tablist', { name: 'Format' })
+      .getByRole('tab', { name: 'Singles', exact: true })
+      .click();
+    await waitVisible(hostPage.getByText('Singles selected. Switched to Americano.'));
+    const mexicanoCard = hostPage.getByRole('button', { name: /Mexicano/ });
+    expect(await mexicanoCard.getAttribute('aria-disabled')).toBe('true');
+    await waitVisible(mexicanoCard.getByText('Doubles only'));
+
+    // Switch back to Doubles, pick Mexicano, review & start
+    await hostPage
+      .getByRole('tablist', { name: 'Format' })
+      .getByRole('tab', { name: 'Doubles', exact: true })
+      .click();
+    await hostPage.getByRole('button', { name: /Mexicano/ }).click();
+    await assertNoHorizontalOverflow(hostPage, [360]);
+    await hostPage.getByRole('button', { name: 'Next' }).click();
+
+    await waitVisible(hostPage.getByText('Social Padel'));
+    await waitVisible(hostPage.getByText('24 pts'));
+    await hostPage.locator('#session-title').fill('Padel Mexicano E2E');
+    await hostPage.getByRole('button', { name: 'Generate first round' }).click();
+    await waitVisible(hostPage.getByText('Court 1'), 10_000);
+
+    const mexicanoSessionId = await hostPage.evaluate(async () => {
+      const res = await fetch('/api/sessions/active');
+      const data = (await res.json()) as { session: { id: string } };
+      return data.session.id;
+    });
+
+    // 4. Social Padel Mexicano: auto-complement, neutral Draw (12-12), Round 2+ Mexicano hint
+    await hostPage.getByRole('button', { name: 'Enter score' }).click();
+    const scoreDialog = hostPage.getByRole('dialog');
+    await waitVisible(scoreDialog.getByText('Team B fills in automatically (24 total points).'));
+    await scoreDialog.getByRole('button', { name: '12', exact: true }).first().click();
+    await waitVisible(scoreDialog.getByText('Draw 12–12'));
+    await waitVisible(scoreDialog.getByText('Draws are allowed. Both teams keep their points.'));
+    await scoreDialog.getByRole('button', { name: 'Save score' }).click();
+    await scoreDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Neutral Draw badge on Live court card
+    await waitVisible(hostPage.getByText('Draw', { exact: true }));
+
+    // Generate Round 2 -> Mexicano toast + Round 2+ Mexicano hint caption
+    await hostPage.getByRole('button', { name: 'Next round' }).click();
+    await waitVisible(hostPage.getByText('Round 2 paired from the live standings.'));
+    await waitVisible(
+      hostPage.getByText('Round 2 pairings: #1 + #4 vs #2 + #3 from the live standings.'),
+    );
+
+    // Read-Only player also sees Round 2 Mexicano hint caption with zero Host buttons
+    await playerPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await waitVisible(
+      playerPage.getByText('Round 2 pairings: #1 + #4 vs #2 + #3 from the live standings.'),
+    );
+    await waitCount(playerPage.getByRole('button', { name: 'Enter score' }), 0);
+
+    // Score Round 2 (15 - 9 auto-complement)
+    await hostPage.getByRole('button', { name: 'Enter score' }).click();
+    await scoreDialog.getByRole('button', { name: '15', exact: true }).first().click();
+    await scoreDialog.getByRole('button', { name: 'Save score' }).click();
+    await scoreDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // 8. CourtMatch 9:16 ShareRecapSheet on Social Padel Mexicano
+    await hostPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Ranking' })
+      .click();
+    await waitVisible(hostPage.getByText(/Padel · Mexicano/));
+    await waitVisible(hostPage.getByRole('columnheader', { name: 'D', exact: true }));
+    await hostPage.getByRole('button', { name: 'Share recap', exact: true }).click();
+    const recapDialog = hostPage.getByRole('dialog', { name: 'Share recap' });
+    await waitVisible(recapDialog);
+    const recapCanvas = recapDialog.getByTestId('recap-preview-canvas');
+    expect(await recapCanvas.getAttribute('data-sport')).toBe('padel');
+    expect(await recapCanvas.getAttribute('data-pill')).toBe('PADEL · MEXICANO');
+    expect((await recapDialog.innerText()).toLowerCase()).not.toContain('shuttlecock');
+
+    const [padelPngDownload] = await Promise.all([
+      hostPage.waitForEvent('download'),
+      recapDialog.getByRole('button', { name: 'Save PNG' }).click(),
+    ]);
+    expect(padelPngDownload.suggestedFilename()).toMatch(/^courtmatch-recap-.*\.png$/);
+    const padelPngPath = path.join(tmpDir, padelPngDownload.suggestedFilename());
+    await padelPngDownload.saveAs(padelPngPath);
+    expect(fs.readFileSync(padelPngPath).subarray(0, 4)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    );
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // 6. Cost Splitter Padel labels + By can default + Read-Only privacy
+    await hostPage.goto(`${baseUrl}/cost/${encodeURIComponent(mexicanoSessionId)}`, {
+      waitUntil: 'networkidle',
+    });
+    await waitVisible(hostPage.getByText('Padel balls'));
+    expect(
+      await hostPage.getByRole('tab', { name: 'By can', exact: true }).getAttribute('aria-selected'),
+    ).toBe('true');
+    await waitVisible(hostPage.getByText('Cans used'));
+    await waitVisible(hostPage.getByText('Price per can'));
+    await waitVisible(hostPage.getByText('Extras (racket rental, drinks…)'));
+    expect(await hostPage.locator('#cost-notes').getAttribute('placeholder')).toBe(
+      'e.g. Racket rental',
+    );
+    expect((await hostPage.evaluate(() => document.body.innerText)).toLowerCase()).not.toContain(
+      'shuttlecock',
+    );
+
+    await hostPage.locator('#cost-court').fill('200000');
+    await hostPage.locator('#cost-unit').fill('90000');
+    // Increment cans qty to 2
+    const qtyInput = hostPage.locator('input[type="number"]').nth(1);
+    await qtyInput.fill('2');
+    await hostPage.getByRole('button', { name: 'Save' }).click();
+    await waitVisible(hostPage.getByText(/380[.,]000/));
+
+    const padelCostSummary = await readCopiedSummary(hostPage);
+    expect(padelCostSummary).toContain('Padel balls');
+    expect(padelCostSummary).toContain('By can');
+    expect(padelCostSummary.toLowerCase()).not.toContain('shuttlecock');
+
+    // Read-Only visitor on Padel Cost Splitter: adaptive labels, ZERO payment accounts UI/API
+    await playerPage.goto(`${baseUrl}/cost/${encodeURIComponent(mexicanoSessionId)}`, {
+      waitUntil: 'networkidle',
+    });
+    await waitVisible(playerPage.getByText(/Padel balls/));
+    await waitCount(playerPage.getByRole('heading', { name: /Transfer accounts/i }), 0);
+    expect(playerPaymentRequests).toEqual([]);
+    await assertNoHorizontalOverflow(playerPage, [375, 360]);
+
+    // End Mexicano session -> verify HistoryDetailPage shows Draw badge & 12–12
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('button', { name: 'End session' }).click();
+    await hostPage.getByRole('alertdialog').getByRole('button', { name: 'End session' }).click();
+    await waitVisible(hostPage.getByText(/Padel · Social Padel · Mexicano/));
+    await waitVisible(hostPage.getByText('12–12'));
+    await waitVisible(hostPage.getByText('Draw', { exact: true }));
+
+    // 5. Tournament Padel Best of 3: Live Point (+1, 0/15/30/40, Undo, Save progress in Read-Only) AND Final Score quick entry
+    await hostPage.goto(`${baseUrl}/players/new`, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('button', { name: 'Select all' }).click();
+    await hostPage.getByRole('button', { name: 'Next' }).click();
+    await hostPage
+      .getByRole('tablist', { name: 'Scoring style' })
+      .getByRole('tab', { name: 'Tournament Padel', exact: true })
+      .click();
+    await hostPage.getByRole('radio', { name: /Best of 3/ }).click();
+    await waitVisible(hostPage.getByText('10-point Super Tiebreak in Set 3'));
+    await hostPage.getByRole('button', { name: 'Next' }).click();
+    await waitVisible(hostPage.getByText('Tournament Padel'));
+    await hostPage.locator('#session-title').fill('Padel Tourney Bo3 E2E');
+    await hostPage.getByRole('button', { name: 'Generate first round' }).click();
+    await waitVisible(hostPage.getByText('Court 1'), 10_000);
+
+    // 5a. Live Point entry -> +1 Team A (15, 30, 40), +1 Team B (15, 30), Undo (30->15), +1 Team B (30), Save progress
+    await hostPage.getByRole('button', { name: 'Enter score' }).click();
+    const tourneyDialog = hostPage.getByRole('dialog');
+    await waitVisible(tourneyDialog.getByRole('button', { name: '+1 Team A' }));
+    await tourneyDialog.getByRole('button', { name: '+1 Team A' }).click();
+    await waitVisible(tourneyDialog.getByText('15', { exact: true }));
+    await tourneyDialog.getByRole('button', { name: '+1 Team A' }).click();
+    await waitVisible(tourneyDialog.getByText('30', { exact: true }));
+    await tourneyDialog.getByRole('button', { name: '+1 Team A' }).click();
+    await waitVisible(tourneyDialog.getByText('40', { exact: true }));
+
+    await tourneyDialog.getByRole('button', { name: '+1 Team B' }).click();
+    await tourneyDialog.getByRole('button', { name: '+1 Team B' }).click();
+    await waitVisible(tourneyDialog.getByText('30', { exact: true }));
+
+    // Undo last point -> rolls Team B back from 30 to 15
+    await tourneyDialog.getByRole('button', { name: 'Undo last point' }).click();
+    await waitVisible(tourneyDialog.getByText('15', { exact: true }));
+    await tourneyDialog.getByRole('button', { name: '+1 Team B' }).click();
+    await waitVisible(tourneyDialog.getByText('30', { exact: true }));
+
+    await tourneyDialog.getByRole('button', { name: 'Save progress' }).click();
+    await waitVisible(hostPage.getByText('Progress saved'));
+    await tourneyDialog.getByRole('button', { name: 'Close' }).click();
+    await tourneyDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Read-Only Player sees live tournament progress (40 / 30 + Playing) with zero Host controls
+    await playerPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await waitVisible(playerPage.getByText('40', { exact: true }));
+    await waitVisible(playerPage.getByText('30', { exact: true }));
+    await waitVisible(playerPage.getByText('Playing', { exact: true }));
+    await waitCount(playerPage.getByRole('button', { name: /Enter score|Edit score/i }), 0);
+    await assertNoHorizontalOverflow(playerPage, [375, 360]);
+
+    // 5b. Switch to Final Score quick set entry (confirm discard live progress), test inline validation + Set 3 Super Tiebreak
+    await hostPage.getByRole('button', { name: /Enter score|Edit score/i }).click();
+    await waitVisible(tourneyDialog);
+    await tourneyDialog.getByRole('tab', { name: 'Final Score', exact: true }).click();
+    const discardDialog = hostPage.getByRole('alertdialog');
+    await waitVisible(discardDialog);
+    await discardDialog.getByRole('button', { name: 'Switch to final score' }).click();
+
+    // Invalid Set 1 (6-5) -> inline validation error & Save disabled
+    await tourneyDialog.getByLabel('Set 1 Team A').fill('6');
+    await tourneyDialog.getByLabel('Set 1 Team B').fill('5');
+    await waitVisible(tourneyDialog.getByText("That's not a finished set score."));
+    expect(
+      await tourneyDialog.getByRole('button', { name: 'Save final score' }).isDisabled(),
+    ).toBe(true);
+
+    // Valid split 1-1 -> Set 3 Super Tiebreak auto-appears
+    await tourneyDialog.getByLabel('Set 1 Team B').fill('4');
+    await tourneyDialog.getByLabel('Set 2 Team A').fill('3');
+    await tourneyDialog.getByLabel('Set 2 Team B').fill('6');
+    await waitVisible(tourneyDialog.getByText('Set 3 · 10-pt Super Tiebreak'));
+    await tourneyDialog.getByLabel('Set 3 Team A').fill('10');
+    await tourneyDialog.getByLabel('Set 3 Team B').fill('7');
+    await waitVisible(tourneyDialog.getByText(/win 2-1/));
+
+    await tourneyDialog.getByRole('button', { name: 'Save final score' }).click();
+    await tourneyDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Live court card shows compact set strip 6-4 · 3-6 · 10-7
+    await waitVisible(hostPage.getByText('6-4 · 3-6 · 10-7'));
+
+    // Ranking This session shows Set +/- + expanded lb.row_sets + ShareRecap PADEL · TOURNEY
+    await hostPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Ranking' })
+      .click();
+    await waitVisible(hostPage.getByRole('columnheader', { name: 'Set +/-', exact: true }));
+    await hostPage.locator('tbody tr').first().click();
+    await waitVisible(hostPage.getByText(/Sets 2–1 · Games 10–10/));
+    await hostPage.getByRole('button', { name: 'Share recap', exact: true }).click();
+    await waitVisible(recapDialog);
+    expect(await recapDialog.getByTestId('recap-preview-canvas').getAttribute('data-pill')).toBe(
+      'PADEL · TOURNEY',
+    );
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // End Tournament Padel session -> HistoryDetailPage shows Tournament metadata + set line
+    await hostPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Live' })
+      .click();
+    await hostPage.getByRole('button', { name: 'End session' }).click();
+    await hostPage.getByRole('alertdialog').getByRole('button', { name: 'End session' }).click();
+    await waitVisible(hostPage.getByText(/Padel · Tournament Padel · Best of 3 · Golden Point/));
+    await waitVisible(hostPage.getByText('6-4 · 3-6 · 10-7'));
+
+    // 7a. Sport-filtered Ranking All-time (no "All" option, lb.empty_sport on Badminton)
+    await hostPage.goto(`${baseUrl}/ranking`, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('tab', { name: 'All-time', exact: true }).click();
+    const rankingSportTabs = hostPage.getByRole('tablist', { name: 'Sport' });
+    await waitVisible(rankingSportTabs);
+    expect(await rankingSportTabs.getByRole('tab').count()).toBe(2);
+    await rankingSportTabs.getByRole('tab', { name: 'Padel', exact: true }).click();
+    await waitVisible(hostPage.getByText('Raka'));
+    await rankingSportTabs.getByRole('tab', { name: 'Badminton', exact: true }).click();
+    await waitVisible(hostPage.getByText('No finished matches for this sport yet.'));
+    await waitVisible(rankingSportTabs);
+    await assertNoHorizontalOverflow(hostPage, [375, 360]);
+
+    // 7b. Sport-filtered History Sessions & All-time ranking at 360px
+    await hostPage.goto(`${baseUrl}/history`, { waitUntil: 'networkidle' });
+    await hostPage.setViewportSize({ width: 360, height: 667 });
+    const historySportTabs = hostPage.getByRole('tablist', { name: 'Sport' });
+    await waitVisible(historySportTabs);
+    await historySportTabs.getByRole('tab', { name: 'Padel', exact: true }).click();
+    await waitVisible(hostPage.getByText('Padel Mexicano E2E'));
+    await waitVisible(hostPage.getByText('Mexicano', { exact: true }));
+    await waitVisible(hostPage.getByText('Padel Tourney Bo3 E2E'));
+    await assertNoHorizontalOverflow(hostPage, [360]);
+
+    await hostPage.getByRole('tab', { name: 'All-time ranking', exact: true }).click();
+    await waitVisible(hostPage.getByText('Raka'));
+    await assertNoHorizontalOverflow(hostPage, [360]);
+
+    // 7c. Public /leaderboard/:clubId: defaults to club.defaultSport (Padel), lb.empty_sport on Badminton, filter persists across 5s polling, Session meta includes sport
+    await playerPage.goto(`${baseUrl}/leaderboard/${encodeURIComponent(padelClubId)}`, {
+      waitUntil: 'networkidle',
+    });
+    await waitVisible(playerPage.getByRole('heading', { name: 'Dpro Padel Club' }));
+    const publicSportTabs = playerPage.getByRole('tablist', { name: 'Sport' });
+    await waitVisible(publicSportTabs);
+    await expect
+      .poll(() =>
+        publicSportTabs.getByRole('tab', { name: 'Padel', exact: true }).getAttribute('aria-selected'),
+      )
+      .toBe('true');
+    await waitVisible(playerPage.getByText('Raka'));
+
+    // Switch to Badminton -> lb.empty_sport single card (filter stays visible)
+    await publicSportTabs.getByRole('tab', { name: 'Badminton', exact: true }).click();
+    await waitVisible(playerPage.getByText('No finished matches for this sport yet.'));
+    await waitVisible(publicSportTabs);
+
+    // Wait across a 5s active-session poll cycle -> verify Badminton stays selected
+    await playerPage.waitForTimeout(5600);
+    expect(
+      await publicSportTabs
+        .getByRole('tab', { name: 'Badminton', exact: true })
+        .getAttribute('aria-selected'),
+    ).toBe('true');
+    await waitVisible(playerPage.getByText('No finished matches for this sport yet.'));
+
+    // Session tab: picker option meta & header metadata include Padel
+    await playerPage.getByRole('tab', { name: 'Session', exact: true }).click();
+    const pubSessionSelect = playerPage.getByRole('combobox', { name: 'Select session' });
+    await waitVisible(pubSessionSelect);
+    await waitVisible(playerPage.getByText(/Padel ·/));
+    await pubSessionSelect.click();
+    const pubListboxId = await pubSessionSelect.getAttribute('aria-controls');
+    expect(pubListboxId).toBeTruthy();
+    const pubListboxText = await playerPage.locator(`#${pubListboxId}`).innerText();
+    expect(pubListboxText).toContain('Padel ·');
+    await playerPage.locator(`#${pubListboxId}`).getByRole('option').first().click();
+
+    await assertNoHorizontalOverflow(playerPage, [375, 360]);
+
+    const unexpectedHostErrors = hostErrors.filter((e) => !e.includes('401 (Unauthorized)'));
+    const unexpectedPlayerErrors = playerErrors.filter((e) => !e.includes('401 (Unauthorized)'));
+    expect(unexpectedHostErrors).toEqual([]);
+    expect(unexpectedPlayerErrors).toEqual([]);
+    expect(playerPaymentRequests).toEqual([]);
+  }, 120_000);
 });

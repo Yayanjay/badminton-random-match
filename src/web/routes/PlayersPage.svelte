@@ -15,14 +15,20 @@
   import { i18n, t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { cn, copyTextToClipboard, formatDate, getClubLeaderboardUrl } from '$lib/utils';
+  import { SPORT_CONFIGS } from '$shared/sports';
   import type {
     ClubDto,
     Gender,
     GenderRule,
+    PadelDeuceRule,
+    PadelMatchFormat,
     PlayerDto,
     ScheduleMode,
+    ScoringConfig,
+    ScoringMode,
     SessionFormat,
     SessionPlayerSeedInput,
+    Sport,
   } from '$shared/types';
   import ActionMenu from '$lib/components/ui/ActionMenu.svelte';
   import Alert from '$lib/components/ui/Alert.svelte';
@@ -61,6 +67,7 @@
   let clubSheetOpen = $state(false);
   let editingClub = $state<ClubDto | null>(null);
   let clubFormName = $state('');
+  let clubFormDefaultSport = $state<Sport>('badminton');
   let clubFormCurrency = $state('IDR');
 
   // Add / Edit Player sheet
@@ -84,6 +91,13 @@
   let guestGender = $state<string>('none');
   let guestSkill = $state(3);
 
+  let sport = $state<Sport>('badminton');
+  let userPickedSport = $state(false);
+  let scoringMode = $state<ScoringMode>('badminton_rally');
+  let matchFormat = $state<PadelMatchFormat>('one_set');
+  let deuceRule = $state<PadelDeuceRule>('golden_point');
+  let superTiebreakSet3 = $state(true);
+
   let format = $state<SessionFormat>('doubles');
   let genderRule = $state<GenderRule>('any');
   let courtCount = $state(2);
@@ -93,7 +107,7 @@
   let scheduleMode = $state<ScheduleMode>('round_by_round');
   let perCourtQueue = $state(false);
   let totalRounds = $state(6);
-  let targetPreset = $state<'21' | '30' | 'custom'>('21');
+  let targetPreset = $state<string>('21');
   let customTargetScore = $state(21);
   let sessionTitle = $state('');
 
@@ -119,6 +133,7 @@
   const clubFormUnchanged = $derived(
     editingClub !== null &&
       clubFormTrimmedName === editingClub.name &&
+      clubFormDefaultSport === (editingClub.defaultSport ?? 'badminton') &&
       clubFormCurrency === editingClub.defaultCurrency,
   );
   const clubFormSaveDisabled = $derived(busy || !clubFormTrimmedName || clubFormUnchanged);
@@ -145,12 +160,70 @@
     }
   });
 
-  const resolvedTargetScore = $derived(
-    targetPreset === '21' ? 21 : targetPreset === '30' ? 30 : Math.max(1, customTargetScore || 21),
+  const isPointsScheduleLocked = $derived(
+    scheduleMode === 'americano' || scheduleMode === 'mexicano',
   );
+
+  const sportTargetPresets = $derived(
+    SPORT_CONFIGS[sport].targetScorePresets.map((n) => String(n)),
+  );
+
+  const resolvedTargetScore = $derived.by(() => {
+    if (targetPreset === 'custom') {
+      return Math.max(1, Math.min(99, Number(customTargetScore) || SPORT_CONFIGS[sport].defaultTargetScore));
+    }
+    const parsed = Number(targetPreset);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : SPORT_CONFIGS[sport].defaultTargetScore;
+  });
+
+  function applySportDefaults(nextSport: Sport, notify: boolean) {
+    const cfg = SPORT_CONFIGS[nextSport];
+    sport = nextSport;
+    scoringMode = cfg.defaultScoringMode;
+    scheduleMode = cfg.defaultScheduleMode;
+    perCourtQueue = false;
+    targetPreset = String(cfg.defaultTargetScore);
+    customTargetScore = cfg.defaultTargetScore;
+    if (nextSport === 'padel') {
+      matchFormat = 'one_set';
+      deuceRule = 'golden_point';
+      superTiebreakSet3 = true;
+    }
+    if (notify) {
+      app.toast(t('setup.rules_updated', { sport: t(`sport.${nextSport}`) }));
+    }
+  }
+
+  function handleFormatChange(nextFormat: SessionFormat) {
+    format = nextFormat;
+    if (nextFormat === 'singles' && scheduleMode === 'mexicano') {
+      scheduleMode = 'americano';
+      app.toast(t('mode.mexicano_reverted'));
+    }
+  }
+
+  function handleScoringStyleChange(nextMode: ScoringMode) {
+    scoringMode = nextMode;
+    if (nextMode === 'padel_social') {
+      const validPresets = new Set([...SPORT_CONFIGS.padel.targetScorePresets.map(String), 'custom']);
+      if (!validPresets.has(targetPreset)) {
+        targetPreset = String(SPORT_CONFIGS.padel.defaultTargetScore);
+        customTargetScore = SPORT_CONFIGS.padel.defaultTargetScore;
+      }
+    }
+  }
 
   $effect(() => {
     void loadClubs();
+  });
+
+  $effect(() => {
+    if (!userPickedSport) {
+      const clubDefault = selectedClub?.defaultSport ?? 'badminton';
+      if (sport !== clubDefault) {
+        applySportDefaults(clubDefault, false);
+      }
+    }
   });
 
   $effect(() => {
@@ -195,6 +268,7 @@
   function openCreateClub() {
     editingClub = null;
     clubFormName = '';
+    clubFormDefaultSport = 'badminton';
     clubFormCurrency = 'IDR';
     clubSheetOpen = true;
   }
@@ -203,6 +277,7 @@
     if (!selectedClub) return;
     editingClub = selectedClub;
     clubFormName = selectedClub.name;
+    clubFormDefaultSport = selectedClub.defaultSport ?? 'badminton';
     clubFormCurrency = selectedClub.defaultCurrency || 'IDR';
     clubSheetOpen = true;
   }
@@ -232,13 +307,18 @@
         const res = await api.updateClub(editingClub.id, {
           name: trimmed,
           defaultCurrency: clubFormCurrency,
+          defaultSport: clubFormDefaultSport,
         });
         clubs = clubs.map((c) => (c.id === res.club.id ? res.club : c));
         clubSheetOpen = false;
         editingClub = null;
         app.toast(t('common.saved'), 'success');
       } else {
-        const res = await api.createClub({ name: trimmed, defaultCurrency: clubFormCurrency });
+        const res = await api.createClub({
+          name: trimmed,
+          defaultCurrency: clubFormCurrency,
+          defaultSport: clubFormDefaultSport,
+        });
         clubs = [...clubs, res.club];
         selectedClubId = res.club.id;
         clubFormName = '';
@@ -400,25 +480,51 @@
         });
       }
 
+      const effectiveScheduleMode: ScheduleMode =
+        format === 'singles' && scheduleMode === 'mexicano' ? 'americano' : scheduleMode;
+      const effectiveScoringConfig: ScoringConfig =
+        scoringMode === 'padel_tournament'
+          ? { matchFormat, deuceRule, superTiebreakSet3 }
+          : scoringMode === 'padel_social'
+            ? { allowDraws: true, autoComplement: true }
+            : {};
+      const effectiveTargetScore =
+        scoringMode === 'padel_tournament'
+          ? matchFormat === 'short_set'
+            ? 4
+            : 6
+          : resolvedTargetScore;
+
       const snapshot = await api.createSession({
         clubId: selectedClubId || null,
         title: sessionTitle.trim() || `Mabar ${formatDate(new Date().toISOString(), i18n.locale)}`,
+        sport,
         format,
         genderRule,
-        scheduleMode,
+        scheduleMode: effectiveScheduleMode,
+        scoringMode,
+        scoringConfig: effectiveScoringConfig,
         courtCount,
-        targetScore: resolvedTargetScore,
-        totalRounds: scheduleMode === 'full_schedule' ? totalRounds : null,
-        perCourtQueue: scheduleMode === 'round_by_round' && canUseCourtQueue ? perCourtQueue : false,
+        targetScore: effectiveTargetScore,
+        totalRounds: effectiveScheduleMode === 'full_schedule' ? totalRounds : null,
+        perCourtQueue:
+          effectiveScheduleMode === 'round_by_round' && canUseCourtQueue ? perCourtQueue : false,
         skillBalancing,
-        avoidRepeats: scheduleMode === 'americano' ? true : avoidRepeats,
-        fairBenchRotation: scheduleMode === 'americano' ? true : fairBenchRotation,
+        avoidRepeats:
+          effectiveScheduleMode === 'americano' || effectiveScheduleMode === 'mexicano'
+            ? true
+            : avoidRepeats,
+        fairBenchRotation:
+          effectiveScheduleMode === 'americano' || effectiveScheduleMode === 'mexicano'
+            ? true
+            : fairBenchRotation,
         players: seeds,
         generateFirstRound: true,
       });
 
       app.setActiveSnapshot(snapshot);
       setupStep = 1;
+      userPickedSport = false;
       perCourtQueue = false;
       clearSelection();
       sessionTitle = '';
@@ -440,7 +546,11 @@
     ]}
     onchange={(v) => {
       subtab = v as 'roster' | 'setup';
-      if (subtab === 'setup') setupStep = 1;
+      if (subtab === 'setup') {
+        setupStep = 1;
+        userPickedSport = false;
+        applySportDefaults(selectedClub?.defaultSport ?? 'badminton', false);
+      }
     }}
   />
 
@@ -725,21 +835,58 @@
         </div>
       {:else if setupStep === 2}
         <div class="space-y-4">
+          <!-- Top-of-card Sport Switcher -->
+          <div class="space-y-1.5">
+            <span class="text-sm font-semibold text-foreground">{t('setup.sport')}</span>
+            <SegmentedControl
+              ariaLabel={t('setup.sport')}
+              value={sport}
+              options={[
+                { value: 'badminton', label: t('sport.badminton') },
+                { value: 'padel', label: t('sport.padel') },
+              ]}
+              onchange={(v) => {
+                const next = v as Sport;
+                if (next !== sport) {
+                  userPickedSport = true;
+                  applySportDefaults(next, true);
+                }
+              }}
+            />
+          </div>
+
+          {#if sport === 'padel'}
+            <div class="space-y-1.5">
+              <span class="text-sm font-semibold text-foreground">{t('setup.scoring_style')}</span>
+              <SegmentedControl
+                ariaLabel={t('setup.scoring_style')}
+                value={scoringMode}
+                options={[
+                  { value: 'padel_social', label: t('setup.scoring_social') },
+                  { value: 'padel_tournament', label: t('setup.scoring_tournament') },
+                ]}
+                onchange={(v) => handleScoringStyleChange(v as ScoringMode)}
+              />
+            </div>
+          {/if}
+
           <div class="space-y-1.5">
             <span class="text-sm font-semibold text-foreground">{t('setup.format')}</span>
             <SegmentedControl
+              ariaLabel={t('setup.format')}
               value={format}
               options={[
                 { value: 'doubles', label: t('format.doubles') },
                 { value: 'singles', label: t('format.singles') },
               ]}
-              onchange={(v) => (format = v as SessionFormat)}
+              onchange={(v) => handleFormatChange(v as SessionFormat)}
             />
           </div>
 
           <div class="space-y-1.5">
             <span class="text-sm font-semibold text-foreground">{t('setup.gender_rule')}</span>
             <SegmentedControl
+              ariaLabel={t('setup.gender_rule')}
               value={genderRule}
               options={[
                 { value: 'any', label: t('rule.any') },
@@ -783,15 +930,49 @@
             </div>
           </Card>
 
-          <!-- Schedule Mode -->
+          <!-- Schedule Mode (5 cards) -->
           <div class="space-y-2">
             <span class="text-sm font-semibold text-foreground">{t('setup.schedule_mode')}</span>
             <div class="space-y-2">
               {#each [
-                { id: 'round_by_round', title: t('mode.round'), desc: t('mode.round_desc'), disabled: false },
-                { id: 'court_queue', title: t('mode.court_queue'), desc: t('mode.court_queue_desc'), disabled: !canUseCourtQueue },
-                { id: 'full_schedule', title: t('mode.full'), desc: t('mode.full_desc'), disabled: false },
-                { id: 'americano', title: t('mode.americano'), desc: t('mode.americano_desc'), disabled: false },
+                {
+                  id: 'round_by_round',
+                  title: t('mode.round'),
+                  desc: t('mode.round_desc'),
+                  disabled: false,
+                  disabledHint: '',
+                },
+                {
+                  id: 'americano',
+                  title: t('mode.americano'),
+                  desc:
+                    scoringMode === 'padel_tournament'
+                      ? t('mode.americano_desc_tourney')
+                      : t('mode.americano_desc'),
+                  disabled: false,
+                  disabledHint: '',
+                },
+                {
+                  id: 'mexicano',
+                  title: t('mode.mexicano'),
+                  desc: t('mode.mexicano_desc'),
+                  disabled: format === 'singles',
+                  disabledHint: t('mode.mexicano_disabled'),
+                },
+                {
+                  id: 'full_schedule',
+                  title: t('mode.full'),
+                  desc: t('mode.full_desc'),
+                  disabled: false,
+                  disabledHint: '',
+                },
+                {
+                  id: 'court_queue',
+                  title: t('mode.court_queue'),
+                  desc: t('mode.court_queue_desc'),
+                  disabled: !canUseCourtQueue,
+                  disabledHint: t('mode.court_queue_disabled'),
+                },
               ] as m (m.id)}
                 {@const active =
                   m.id === 'court_queue'
@@ -819,10 +1000,10 @@
                       scheduleMode = m.id as ScheduleMode;
                       perCourtQueue = false;
                     }
-                    if (m.id === 'americano') {
+                    if (m.id === 'americano' || m.id === 'mexicano') {
                       avoidRepeats = true;
                       fairBenchRotation = true;
-                      if (targetPreset === '21') {
+                      if (sport === 'badminton' && targetPreset === '21') {
                         targetPreset = 'custom';
                         customTargetScore = 32;
                       }
@@ -832,9 +1013,9 @@
                   <div class="min-w-0">
                     <p class="text-sm font-semibold text-foreground">{m.title}</p>
                     <p class="text-xs text-muted-foreground">{m.desc}</p>
-                    {#if m.id === 'court_queue' && m.disabled}
+                    {#if m.disabled && m.disabledHint}
                       <p class="mt-0.5 text-xs font-medium text-muted-foreground">
-                        {t('mode.court_queue_disabled')}
+                        {m.disabledHint}
                       </p>
                     {/if}
                   </div>
@@ -874,6 +1055,157 @@
             </Card>
           {/if}
 
+          <!-- Target Score or Tournament Match Format -->
+          {#if scoringMode === 'padel_tournament'}
+            <div class="space-y-4">
+              <div class="space-y-2">
+                <span class="text-sm font-semibold text-foreground">{t('setup.match_format')}</span>
+                <Card class="divide-y divide-border overflow-hidden">
+                  {#each [
+                    {
+                      id: 'short_set' as PadelMatchFormat,
+                      title: t('setup.format_short'),
+                      hint: t('setup.format_short_hint'),
+                    },
+                    {
+                      id: 'one_set' as PadelMatchFormat,
+                      title: t('setup.format_one'),
+                      hint: t('setup.format_one_hint'),
+                    },
+                    {
+                      id: 'best_of_3' as PadelMatchFormat,
+                      title: t('setup.format_bo3'),
+                      hint: t('setup.format_bo3_hint'),
+                    },
+                  ] as fmt (fmt.id)}
+                    {@const active = matchFormat === fmt.id}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      class={cn(
+                        'flex min-h-16 w-full items-center justify-between gap-3 px-4 py-3 text-left transition-colors',
+                        active ? 'bg-primary-soft/60' : 'hover:bg-muted/40',
+                      )}
+                      onclick={() => (matchFormat = fmt.id)}
+                    >
+                      <div class="min-w-0">
+                        <p class="text-sm font-semibold text-foreground">{fmt.title}</p>
+                        <p class="text-xs text-muted-foreground">{fmt.hint}</p>
+                      </div>
+                      <span
+                        class={cn(
+                          'h-5 w-5 shrink-0 rounded-full border-2',
+                          active ? 'border-primary bg-primary' : 'border-input',
+                        )}
+                      ></span>
+                    </button>
+                  {/each}
+                </Card>
+              </div>
+
+              <div class="space-y-1.5">
+                <span class="text-sm font-semibold text-foreground">{t('setup.deuce_rule')}</span>
+                <SegmentedControl
+                  ariaLabel={t('setup.deuce_rule')}
+                  value={deuceRule}
+                  options={[
+                    { value: 'golden_point', label: t('setup.deuce_golden') },
+                    { value: 'advantage', label: t('setup.deuce_advantage') },
+                  ]}
+                  onchange={(v) => (deuceRule = v as PadelDeuceRule)}
+                />
+                <p class="text-xs text-muted-foreground">
+                  {deuceRule === 'golden_point'
+                    ? t('setup.deuce_golden_hint')
+                    : t('setup.deuce_advantage_hint')}
+                </p>
+              </div>
+
+              {#if matchFormat === 'best_of_3'}
+                <Card class="overflow-hidden">
+                  <div class="flex min-h-14 items-center justify-between gap-3 px-4 py-2.5">
+                    <div class="min-w-0">
+                      <p class="text-sm font-medium text-foreground">{t('setup.super_tiebreak')}</p>
+                      <p class="text-xs text-muted-foreground">{t('setup.super_tiebreak_hint')}</p>
+                    </div>
+                    <Switch
+                      checked={superTiebreakSet3}
+                      label={t('setup.super_tiebreak')}
+                      onchange={(v) => (superTiebreakSet3 = v)}
+                    />
+                  </div>
+                </Card>
+              {/if}
+            </div>
+          {:else}
+            <div class="space-y-2">
+              <span class="text-sm font-semibold text-foreground">
+                {scoringMode === 'padel_social' || isPointsScheduleLocked
+                  ? t('setup.target_americano')
+                  : t('setup.target')}
+              </span>
+              <div
+                role="tablist"
+                aria-label={scoringMode === 'padel_social' || isPointsScheduleLocked
+                  ? t('setup.target_americano')
+                  : t('setup.target')}
+                class="inline-flex w-full items-center gap-1 rounded-md bg-muted p-1"
+              >
+                {#each sportTargetPresets as preset (preset)}
+                  {@const active = targetPreset === preset}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    class={cn(
+                      'min-h-[44px] min-w-0 flex-1 rounded-sm px-1.5 text-sm font-semibold tabular-nums transition-colors',
+                      active
+                        ? 'bg-card text-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                    onclick={() => (targetPreset = preset)}
+                  >
+                    {preset}
+                  </button>
+                {/each}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={targetPreset === 'custom'}
+                  class={cn(
+                    'min-h-[44px] shrink-0 rounded-sm px-2.5 text-xs font-semibold transition-colors sm:px-3 sm:text-sm',
+                    targetPreset === 'custom'
+                      ? 'bg-card text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                  onclick={() => (targetPreset = 'custom')}
+                >
+                  {t('setup.target_custom')}
+                </button>
+              </div>
+              {#if targetPreset === 'custom'}
+                <Input
+                  type="number"
+                  inputmode="numeric"
+                  min={1}
+                  max={99}
+                  bind:value={customTargetScore}
+                />
+              {/if}
+              {#if scoringMode === 'padel_social'}
+                <div class="space-y-0.5 text-xs text-muted-foreground">
+                  {#if isPointsScheduleLocked}
+                    <p>{t('setup.social_auto_hint')}</p>
+                  {/if}
+                  {#if resolvedTargetScore % 2 === 0}
+                    <p>{t('setup.social_draw_hint')}</p>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
           <!-- Rules Switches -->
           <Card class="divide-y divide-border overflow-hidden">
             <div class="flex min-h-14 items-center justify-between gap-3 px-4 py-2">
@@ -887,7 +1219,7 @@
             <div class="flex min-h-14 items-center justify-between gap-3 px-4 py-2">
               <div>
                 <span class="text-sm font-medium text-foreground">{t('setup.avoid_repeats')}</span>
-                {#if scheduleMode === 'americano'}
+                {#if isPointsScheduleLocked}
                   <p class="flex items-center gap-1 text-xs text-muted-foreground">
                     <Lock size={12} />
                     <span>{t('setup.required_americano')}</span>
@@ -895,8 +1227,8 @@
                 {/if}
               </div>
               <Switch
-                checked={scheduleMode === 'americano' ? true : avoidRepeats}
-                disabled={scheduleMode === 'americano'}
+                checked={isPointsScheduleLocked ? true : avoidRepeats}
+                disabled={isPointsScheduleLocked}
                 label={t('setup.avoid_repeats')}
                 onchange={(v) => (avoidRepeats = v)}
               />
@@ -904,7 +1236,7 @@
             <div class="flex min-h-14 items-center justify-between gap-3 px-4 py-2">
               <div>
                 <span class="text-sm font-medium text-foreground">{t('setup.fair_bench')}</span>
-                {#if scheduleMode === 'americano'}
+                {#if isPointsScheduleLocked}
                   <p class="flex items-center gap-1 text-xs text-muted-foreground">
                     <Lock size={12} />
                     <span>{t('setup.required_americano')}</span>
@@ -912,38 +1244,13 @@
                 {/if}
               </div>
               <Switch
-                checked={scheduleMode === 'americano' ? true : fairBenchRotation}
-                disabled={scheduleMode === 'americano'}
+                checked={isPointsScheduleLocked ? true : fairBenchRotation}
+                disabled={isPointsScheduleLocked}
                 label={t('setup.fair_bench')}
                 onchange={(v) => (fairBenchRotation = v)}
               />
             </div>
           </Card>
-
-          <!-- Target Score -->
-          <div class="space-y-2">
-            <span class="text-sm font-semibold text-foreground">
-              {scheduleMode === 'americano' ? t('setup.target_americano') : t('setup.target')}
-            </span>
-            <SegmentedControl
-              value={targetPreset}
-              options={[
-                { value: '21', label: '21' },
-                { value: '30', label: '30' },
-                { value: 'custom', label: t('setup.target_custom') },
-              ]}
-              onchange={(v) => (targetPreset = v as '21' | '30' | 'custom')}
-            />
-            {#if targetPreset === 'custom'}
-              <Input
-                type="number"
-                inputmode="numeric"
-                min={1}
-                max={99}
-                bind:value={customTargetScore}
-              />
-            {/if}
-          </div>
 
           <div class="grid grid-cols-2 gap-2.5 pt-2">
             <Button variant="outline" onclick={() => (setupStep = 1)}>
@@ -967,49 +1274,112 @@
           <Card class="divide-y divide-border overflow-hidden">
             <button
               type="button"
-              class="flex min-h-14 w-full items-center justify-between px-4 py-3 text-left hover:bg-muted/40"
-              onclick={() => (setupStep = 1)}
-            >
-              <span class="text-sm text-muted-foreground">{t('players.title')}</span>
-              <span class="text-sm font-semibold text-foreground">
-                {t('setup.selected', { n: totalSelectedCount })}
-              </span>
-            </button>
-            <button
-              type="button"
-              class="flex min-h-14 w-full items-center justify-between px-4 py-3 text-left hover:bg-muted/40"
+              class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
               onclick={() => (setupStep = 2)}
             >
-              <span class="text-sm text-muted-foreground">{t('setup.format')}</span>
-              <span class="text-sm font-semibold text-foreground">
-                {t(`format.${format}`)} · {t(`rule.${genderRule}`)}
+              <span class="shrink-0 text-sm text-muted-foreground">{t('setup.sport')}</span>
+              <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
+                {t(`sport.${sport}`)}
               </span>
             </button>
+            {#if sport === 'padel'}
+              <button
+                type="button"
+                class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
+                onclick={() => (setupStep = 2)}
+              >
+                <span class="shrink-0 text-sm text-muted-foreground">{t('setup.review_scoring')}</span>
+                <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
+                  {scoringMode === 'padel_tournament'
+                    ? t('setup.scoring_tournament')
+                    : t('setup.scoring_social')}
+                </span>
+              </button>
+            {/if}
+            {#if scoringMode === 'padel_tournament'}
+              <button
+                type="button"
+                class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
+                onclick={() => (setupStep = 2)}
+              >
+                <span class="shrink-0 text-sm text-muted-foreground">{t('setup.match_format')}</span>
+                <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
+                  {matchFormat === 'short_set'
+                    ? t('setup.format_short')
+                    : matchFormat === 'best_of_3'
+                      ? t('setup.format_bo3')
+                      : t('setup.format_one')}
+                  <span class="block text-xs font-normal text-muted-foreground">
+                    {t('setup.deuce_rule')}: {deuceRule === 'golden_point'
+                      ? t('setup.deuce_golden')
+                      : t('setup.deuce_advantage')}{matchFormat === 'best_of_3' && superTiebreakSet3
+                      ? ` · ${t('setup.super_tiebreak')}`
+                      : ''}
+                  </span>
+                </span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
+                onclick={() => (setupStep = 2)}
+              >
+                <span class="shrink-0 text-sm text-muted-foreground">
+                  {scoringMode === 'padel_social' || isPointsScheduleLocked
+                    ? t('setup.target_americano')
+                    : t('setup.target')}
+                </span>
+                <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground tabular-nums">
+                  {resolvedTargetScore} pts
+                </span>
+              </button>
+            {/if}
             <button
               type="button"
-              class="flex min-h-14 w-full items-center justify-between px-4 py-3 text-left hover:bg-muted/40"
+              class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
               onclick={() => (setupStep = 2)}
             >
-              <span class="text-sm text-muted-foreground">{t('setup.courts')}</span>
-              <span class="text-sm font-semibold text-foreground">
-                {usableCourts} ({courtCount} max)
-              </span>
-            </button>
-            <button
-              type="button"
-              class="flex min-h-14 w-full items-center justify-between px-4 py-3 text-left hover:bg-muted/40"
-              onclick={() => (setupStep = 2)}
-            >
-              <span class="text-sm text-muted-foreground">{t('setup.schedule_mode')}</span>
-              <span class="text-sm font-semibold text-foreground">
+              <span class="shrink-0 text-sm text-muted-foreground">{t('setup.schedule_mode')}</span>
+              <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
                 {perCourtQueue
                   ? t('mode.court_queue')
                   : scheduleMode === 'round_by_round'
                     ? t('mode.round')
                     : scheduleMode === 'full_schedule'
                       ? `${t('mode.full')} (${totalRounds})`
-                      : t('mode.americano')}
-                · {resolvedTargetScore} pts
+                      : scheduleMode === 'mexicano'
+                        ? t('mode.mexicano')
+                        : t('mode.americano')}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
+              onclick={() => (setupStep = 2)}
+            >
+              <span class="shrink-0 text-sm text-muted-foreground">{t('setup.format')}</span>
+              <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
+                {t(`format.${format}`)} · {t(`rule.${genderRule}`)}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
+              onclick={() => (setupStep = 2)}
+            >
+              <span class="shrink-0 text-sm text-muted-foreground">{t('setup.courts')}</span>
+              <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
+                {usableCourts} ({courtCount} max)
+              </span>
+            </button>
+            <button
+              type="button"
+              class="flex min-h-14 w-full items-start justify-between gap-3 px-4 py-3 text-left hover:bg-muted/40"
+              onclick={() => (setupStep = 1)}
+            >
+              <span class="shrink-0 text-sm text-muted-foreground">{t('players.title')}</span>
+              <span class="min-w-0 break-words text-right text-sm font-semibold text-foreground">
+                {t('setup.selected', { n: totalSelectedCount })}
               </span>
             </button>
           </Card>
@@ -1052,6 +1422,19 @@
       <Input id="club-form-name" bind:value={clubFormName} maxlength={80} required />
     </div>
     <div class="space-y-1.5">
+      <span class="text-sm font-medium text-foreground">{t('roster.club_sport')}</span>
+      <SegmentedControl
+        ariaLabel={t('roster.club_sport')}
+        value={clubFormDefaultSport}
+        options={[
+          { value: 'badminton', label: t('sport.badminton') },
+          { value: 'padel', label: t('sport.padel') },
+        ]}
+        onchange={(v) => (clubFormDefaultSport = v as Sport)}
+      />
+      <p class="text-xs text-muted-foreground">{t('roster.club_sport_help')}</p>
+    </div>
+    <div class="space-y-1.5">
       <label for="club-form-currency" class="text-sm font-medium text-foreground">
         {t('cost.currency')}
       </label>
@@ -1062,9 +1445,14 @@
         options={currencyOptions}
       />
     </div>
-    <Button type="submit" class="w-full" disabled={clubFormSaveDisabled}>
-      {t('common.save')}
-    </Button>
+    <div class="grid grid-cols-2 gap-2.5 pt-1">
+      <Button type="button" variant="outline" class="h-12 w-full" disabled={busy} onclick={closeClubSheet}>
+        {t('common.cancel')}
+      </Button>
+      <Button type="submit" class="h-12 w-full" disabled={clubFormSaveDisabled}>
+        {t('common.save')}
+      </Button>
+    </div>
   </form>
 </Sheet>
 

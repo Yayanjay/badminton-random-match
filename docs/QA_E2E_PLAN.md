@@ -137,3 +137,56 @@ Verdict: **PASS** — 0 blocking defects, 1 non-blocking test-coverage note.
 Independent probe confirmed: live auto-selection; picker capped at 5 and club-scoped; manual past selection survives a 6.5s polling cycle; ended-live session stops showing `Live` and stays displayed; 0-scored session hides all Share CTAs; top CTA 44px and row share buttons 44x44px; no overflow at 375/360px; 0-session and club-not-found states; zero 401, payment-account requests, console/page/CSP errors.
 
 Non-blocking note: the committed `ZAY-62` Playwright suite covers the main live/recent/isolation journey, but not the 0-session, 0-scored, club-not-found, 5-session cap, or manual-selection-vs-poll cases. Those pass in the independent probe above and are candidates for future suite hardening.
+
+---
+
+## CourtMatch Multi-Sport Padel (Social, Tourney, Mexicano) & Regression QA Plan (`ZAY-70`)
+
+Independently verifies `ZAY-65` (Architecture Sec 14), `ZAY-66` (Design System Sec 9), `ZAY-67` (Backend + Migration `0004` + Padel/Mexicano engines), and `ZAY-68` (Frontend CourtMatch rebrand + Padel UI + 375px/360px E2E).
+
+### F. Acceptance Verification Matrix
+
+| Area | Verification Scope | Method | Status |
+|---|---|---|---|
+| **Build & Typecheck** | `npm run typecheck` (`tsc --noEmit` + `svelte-check`), `npm run build` (`build:server` + `build:web`) | CLI | PASS (0 errors, 0 warnings; built in `3.27s`, PWA precache `544.78 KiB`) |
+| **Full Test Baseline** | All 11 test files (unit, API, property, security, payment privacy, recap, multi-sport, E2E) | `npm test` | PASS (`11/11` files, `86/86` tests in `58.56s`) |
+| **E2E Flake Check** | Consecutive repeat runs of `tests/e2e-browser.test.ts` | `npx vitest run` ×2 | PASS (Run 1: `6/6` in `58.81s`; Run 2: `6/6` in `59.79s`; 0 flakes) |
+| **CourtMatch Rebrand & i18n** | `<title>` `CourtMatch — Badminton & Padel`, Top Bar wordmark (no image/emoji/switcher), EN/ID key parity | E2E + Node check | PASS (`462` EN / `462` ID keys, `0` missing, `0` empty, `0` `{@html}`, `0` unsafe DOM sinks) |
+| **Social Padel & Mexicano** | 4/6/8-player rounds, Round 2+ live standings (`#1+#4 vs #2+#3`, anti-repeat swap), fair bench rotation, Singles+Mexicano guard, auto-complement, neutral Draws, Cost Splitter (`Padel balls`, `By can`, racket rental placeholder), 9:16 ShareRecap (`PADEL · MEXICANO`, zero `"shuttlecock"`) | `multi-sport-padel.test.ts` + E2E + independent probe | PASS |
+| **Tournament Padel Scoring** | Live Point (`0-15-30-40`, Golden Point & Deuce/Advantage `AD`, 7-pt Tiebreak at `4-4`/`6-6`, Bo3 + 10-pt Super Tiebreak, post-finish Undo, Save progress full reload without `DataCloneError`), Final Score quick entry (`parseQuickSetScores`, Set 3 auto-appears at `1-1`), 9:16 ShareRecap (`PADEL · TOURNEY`) | `multi-sport-padel.test.ts` + E2E + independent probe | PASS |
+| **Club `defaultSport` & Isolation** | `Badminton \| Padel` toggle in club form, wizard preselect + override reset toast, `?sport=` filtered Ranking/History/Public `/leaderboard/:clubId` persisted across 5s polling | E2E (`ZAY-68`) | PASS |
+| **Badminton & Legacy Compatibility** | Legacy Badminton Cost Splitter (`Shuttlecock` label intact), pre-`0004` backup (`app: 'badminton-random-match'`, no new fields) AND new `'courtmatch'` backup round-trip via UI and API | `multi-sport-padel.test.ts` + independent probe | PASS |
+| **Mobile UX, CSP & Privacy** | `360px` & `375px` zero horizontal overflow, touch targets `>=44px` (`+1A=56px`, `+1B=56px`, `Undo=44px`, `Save=48px`), CSP (`font-src 'self'`, `img-src 'self' data:`), zero console/page/CSP errors, zero Host-Only payment-account leaks in Read-Only mode | E2E + independent probe | PASS |
+
+### G. Final Verification Result (`ZAY-70`, 2026-12-28)
+
+Verdict: **PASS** — **0 blocking defects**, **3 non-blocking notes**.
+
+| Check | Command / Source | Result |
+|---|---|---|
+| Types & Svelte a11y | `npm run typecheck` | PASS — `tsc` clean, `svelte-check` 0 errors / 0 warnings |
+| Production build | `npm run build` | PASS — `3.27s`; PWA SW precache 11 entries (`544.78 KiB`) |
+| Full regression suite | `npm test` | PASS — `11/11` files, `86/86` tests (`58.56s`) |
+| E2E repeatability (Run 1) | `npx vitest run tests/e2e-browser.test.ts` | PASS — `6/6` tests (`58.81s`, tests `57.74s`) |
+| E2E repeatability (Run 2) | `npx vitest run tests/e2e-browser.test.ts` | PASS — `6/6` tests (`59.79s`, tests `59.20s`) |
+| i18n parity & DOM safety | Node parity script + grep | PASS — `462/462` keys EN/ID, `0` `{@html}`, `0` unsafe DOM sinks |
+| Independent QA edge probe | `scratch/zay70-probe.mjs` (outside repo) against `dist/server/entry-node.js` + SQLite | PASS — `11/11` checks |
+
+Independent probe confirmed:
+1. CSP headers enforce `font-src 'self'` and `img-src 'self' data:`.
+2. Mexicano 6-player bench rotation: both Round 1 sitters played in Round 2.
+3. Mexicano 8-player standings pairing: Court 1 received the top 4 players (`#1+#4 vs #2+#3`) with 0 repeated teams.
+4. Legacy pre-`0004` JSON backup (`app: 'badminton-random-match'`, `defaultSport`/`sport`/`isMexicano`/`scoringMode`/`scoringConfig`/`scoreDetail` stripped) imported cleanly via `BackupPage` UI with Badminton defaults restored.
+5. Badminton Cost Splitter regression keeps `Shuttlecock` labels intact with zero `Padel balls` leak.
+6. New `'courtmatch'` JSON backup exported and re-imported via `BackupPage` UI cleanly.
+7. ScoreEntrySheet Live Point touch targets meet `>=44px` (`+1 Team A=56px`, `+1 Team B=56px`, `Undo last point=44px`, `Save progress=48px`).
+8. Tournament Padel Deuce / Advantage: `40-40 -> AD -> 40-40 -> AD -> Game 1-0`.
+9. Save progress full page reload + reopen + tap `+1` + Save progress + Undo executed with zero Svelte 5 Proxy `DataCloneError`.
+10. Short Set `4-4` 7-pt Tiebreak triggered cleanly, match finished at `5-4` (`+1` controls hidden), and post-finish `Undo last point` reopened the match with `+1` re-enabled.
+11. Zero console errors, zero page errors, and zero CSP violations across all probe flows.
+
+Non-blocking notes (carry-over / v1.1 polish):
+1. In `ScoreEntrySheet.svelte` (previously noted in `ZAY-68` review), if Host taps `Save progress`, switches to `Final Score` (confirming discard), and switches back to `Live Point` without closing the sheet, the displayed `match.scoreDetail` still shows the initial snapshot until the sheet is reopened.
+2. In `src/shared/validation.ts` / `stats.repo.ts` (previously noted in `ZAY-67` review), `targetScore` defaults to `24` for `padel_tournament` (ignored), live tiebreak is capped at `MAX_POINT_HISTORY` (`300`) vs `<=99` in quick mode, and `tourneyMatches` query can be scoped per club in a future cleanup.
+3. Native Web Share API on physical iOS/Android devices and live production D1 write flows after applying migration `0004` remain unverified (out of scope for local QA; no `wrangler d1 migrations apply` or `wrangler deploy` executed).
+

@@ -23,6 +23,7 @@
     SessionExpenseResponse,
     SessionPaymentAccountsResponse,
     ShuttlecockMode,
+    Sport,
   } from '$shared/types';
   import ActionMenu from '$lib/components/ui/ActionMenu.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
@@ -42,6 +43,7 @@
 
   let data = $state<SessionExpenseResponse | null>(null);
   let sessionTitle = $state('');
+  let sessionSport = $state<Sport>('badminton');
   let loading = $state(true);
   let busy = $state(false);
 
@@ -60,6 +62,30 @@
   let shuttlecockUnitPrice = $state(0);
   let extraFee = $state(0);
   let notes = $state('');
+
+  const isPadel = $derived(sessionSport === 'padel');
+  const consumableLabel = $derived(isPadel ? t('cost.padel.balls') : t('cost.shuttle'));
+  const consumablePieceLabel = $derived(isPadel ? t('cost.padel.by_piece') : t('cost.by_piece'));
+  const consumablePackLabel = $derived(isPadel ? t('cost.padel.by_can') : t('cost.by_tube'));
+  const consumableQtyLabel = $derived(
+    shuttlecockMode === 'tube'
+      ? isPadel
+        ? t('cost.padel.qty_can')
+        : t('cost.qty_tube')
+      : isPadel
+        ? t('cost.padel.qty_piece')
+        : t('cost.qty_piece'),
+  );
+  const consumablePriceLabel = $derived(
+    shuttlecockMode === 'tube'
+      ? isPadel
+        ? t('cost.padel.price_can')
+        : t('cost.price_tube')
+      : isPadel
+        ? t('cost.padel.price_piece')
+        : t('cost.price_piece'),
+  );
+  const extrasLabel = $derived(isPadel ? t('cost.padel.extras') : t('cost.extras'));
 
   // Clipboard fallback sheet
   let fallbackCopyText = $state<string | null>(null);
@@ -335,8 +361,10 @@
         api.getSessionExpense(id),
         api.getSession(id).catch(() => null),
       ]);
-      applyExpenseResponse(expRes);
+      const resolvedSport: Sport = sessRes?.data?.session.sport ?? 'badminton';
+      sessionSport = resolvedSport;
       sessionTitle = sessRes?.data?.session.title ?? '';
+      applyExpenseResponse(expRes, resolvedSport);
     } catch (err) {
       app.handleError(err);
     } finally {
@@ -344,7 +372,7 @@
     }
   }
 
-  function applyExpenseResponse(res: SessionExpenseResponse) {
+  function applyExpenseResponse(res: SessionExpenseResponse, sport: Sport = sessionSport) {
     data = res;
     if (res.expense) {
       currency = res.expense.currency;
@@ -356,6 +384,12 @@
       notes = res.expense.notes;
     } else {
       currency = res.summary.currency || 'IDR';
+      courtFee = 0;
+      shuttlecockMode = sport === 'padel' ? 'tube' : 'unit';
+      shuttlecockQty = 0;
+      shuttlecockUnitPrice = 0;
+      extraFee = 0;
+      notes = '';
     }
   }
 
@@ -444,6 +478,35 @@
     if (!data) return '';
     const cur = data.summary.currency || currency;
     const loc = i18n.locale;
+    const breakdownLines: string[] = [];
+    if (data.summary.shuttlecockCost > 0 || data.summary.extraFee > 0) {
+      if (data.summary.courtFee > 0) {
+        breakdownLines.push(
+          `${t('cost.court_fee')}: ${formatCurrency(data.summary.courtFee, cur, loc)}`,
+        );
+      }
+      if (data.summary.shuttlecockCost > 0) {
+        const qty = data.expense?.shuttlecockQty ?? shuttlecockQty;
+        const mode = data.expense?.shuttlecockMode ?? shuttlecockMode;
+        const modeLbl =
+          mode === 'tube'
+            ? isPadel
+              ? t('cost.padel.by_can')
+              : t('cost.by_tube')
+            : isPadel
+              ? t('cost.padel.by_piece')
+              : t('cost.by_piece');
+        const qtyPart = qty > 0 ? ` (${qty} · ${modeLbl})` : '';
+        breakdownLines.push(
+          `${consumableLabel}${qtyPart}: ${formatCurrency(data.summary.shuttlecockCost, cur, loc)}`,
+        );
+      }
+      if (data.summary.extraFee > 0) {
+        breakdownLines.push(
+          `${extrasLabel}: ${formatCurrency(data.summary.extraFee, cur, loc)}`,
+        );
+      }
+    }
     const lines = [
       `${sessionTitle || t('cost.title')} — ${t('cost.title')}`,
       `${t('cost.total')}: ${formatCurrency(data.summary.totalCost, cur, loc)}`,
@@ -455,6 +518,7 @@
       })} · ${t('cost.remaining', {
         amount: formatCurrency(data.summary.remainingAmount, cur, loc),
       })}`,
+      ...breakdownLines,
       '',
       ...data.participants.map((p) => {
         if (p.isExempt) return `- ${p.displayName}: ${t('cost.exempt')}`;
@@ -556,12 +620,12 @@
           </div>
 
           <div class="space-y-2">
-            <span class="text-xs font-medium text-muted-foreground">{t('cost.shuttle')}</span>
+            <span class="text-xs font-medium text-muted-foreground">{consumableLabel}</span>
             <SegmentedControl
               value={shuttlecockMode}
               options={[
-                { value: 'unit', label: t('cost.by_piece') },
-                { value: 'tube', label: t('cost.by_tube') },
+                { value: 'unit', label: consumablePieceLabel },
+                { value: 'tube', label: consumablePackLabel },
               ]}
               onchange={(v) => (shuttlecockMode = v as ShuttlecockMode)}
             />
@@ -570,7 +634,7 @@
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div class="space-y-1">
               <span class="text-xs font-medium text-muted-foreground">
-                {shuttlecockMode === 'tube' ? t('cost.qty_tube') : t('cost.qty_piece')}
+                {consumableQtyLabel}
               </span>
               <div class="flex items-center gap-2">
                 <button
@@ -598,7 +662,7 @@
             </div>
             <div class="space-y-1">
               <label for="cost-unit" class="text-xs font-medium text-muted-foreground">
-                {shuttlecockMode === 'tube' ? t('cost.price_tube') : t('cost.price_piece')}
+                {consumablePriceLabel}
               </label>
               <Input
                 id="cost-unit"
@@ -612,16 +676,28 @@
 
           <div class="space-y-1">
             <label for="cost-extra" class="text-xs font-medium text-muted-foreground">
-              {t('cost.extras')}
+              {extrasLabel}
             </label>
-            <Input id="cost-extra" type="number" inputmode="numeric" min={0} bind:value={extraFee} />
+            <Input
+              id="cost-extra"
+              type="number"
+              inputmode="numeric"
+              min={0}
+              placeholder={isPadel ? t('cost.padel.extra_placeholder') : undefined}
+              bind:value={extraFee}
+            />
           </div>
 
           <div class="space-y-1">
             <label for="cost-notes" class="text-xs font-medium text-muted-foreground">
               {t('cost.notes')} ({t('common.optional')})
             </label>
-            <Input id="cost-notes" maxlength={200} bind:value={notes} />
+            <Input
+              id="cost-notes"
+              maxlength={200}
+              placeholder={isPadel ? t('cost.padel.extra_placeholder') : undefined}
+              bind:value={notes}
+            />
           </div>
 
           <Button class="w-full" disabled={busy} onclick={() => void saveCosts()}>
@@ -636,13 +712,15 @@
               </span>
             </div>
             <div class="flex justify-between py-2">
-              <span class="text-muted-foreground">{t('cost.shuttle')}</span>
+              <span class="text-muted-foreground">
+                {consumableLabel}{#if data.expense && data.expense.shuttlecockQty > 0} · {data.expense.shuttlecockQty} ({data.expense.shuttlecockMode === 'tube' ? consumablePackLabel : consumablePieceLabel}){/if}
+              </span>
               <span class="font-semibold tabular-nums">
                 {formatCurrency(data.summary.shuttlecockCost, cur, i18n.locale)}
               </span>
             </div>
             <div class="flex justify-between py-2">
-              <span class="text-muted-foreground">{t('cost.extras')}</span>
+              <span class="text-muted-foreground">{extrasLabel}</span>
               <span class="font-semibold tabular-nums">
                 {formatCurrency(data.summary.extraFee, cur, i18n.locale)}
               </span>

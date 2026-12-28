@@ -1,4 +1,9 @@
 import {
+  getSportConfig,
+  parseScoringConfigJson,
+  serializeScoringConfig,
+} from '../../shared/sports.js';
+import {
   AppError,
   type AddSessionPlayerInput,
   type CreateSessionInput,
@@ -6,12 +11,14 @@ import {
   type GenderRule,
   type GeneratedRound,
   type ScheduleMode,
+  type ScoringMode,
   type SessionDto,
   type SessionFormat,
   type SessionListItemDto,
   type SessionPlayerDto,
   type SessionPlayerStatus,
   type SessionStatus,
+  type Sport,
   type UpdateSessionInput,
   type UpdateSessionPlayerInput,
 } from '../../shared/types.js';
@@ -22,10 +29,14 @@ interface SessionRow {
   id: string;
   club_id: string | null;
   title: string;
+  sport?: Sport;
   status: SessionStatus;
   format: SessionFormat;
   gender_rule: GenderRule;
   schedule_mode: ScheduleMode;
+  is_mexicano?: number;
+  scoring_mode?: ScoringMode;
+  scoring_config_json?: string;
   court_count: number;
   target_score: number;
   total_rounds: number | null;
@@ -61,14 +72,23 @@ interface SessionPlayerRow {
 }
 
 function mapSession(row: SessionRow): SessionDto {
+  const sport: Sport = row.sport ?? 'badminton';
+  const scoringMode: ScoringMode = row.scoring_mode ?? 'badminton_rally';
+  const scheduleMode: ScheduleMode =
+    row.schedule_mode === 'americano' && Number(row.is_mexicano ?? 0) === 1
+      ? 'mexicano'
+      : row.schedule_mode;
   return {
     id: row.id,
     clubId: row.club_id,
     title: row.title,
+    sport,
     status: row.status,
     format: row.format,
     genderRule: row.gender_rule,
-    scheduleMode: row.schedule_mode,
+    scheduleMode,
+    scoringMode,
+    scoringConfig: parseScoringConfigJson(scoringMode, row.scoring_config_json),
     courtCount: Number(row.court_count),
     targetScore: Number(row.target_score),
     totalRounds: row.total_rounds !== null ? Number(row.total_rounds) : null,
@@ -114,6 +134,7 @@ export class SessionsRepository {
   async listSessions(filters: {
     status?: SessionStatus;
     clubId?: string;
+    sport?: Sport | 'all';
     limit: number;
     offset: number;
   }): Promise<{ sessions: SessionListItemDto[]; total: number; limit: number; offset: number }> {
@@ -127,6 +148,10 @@ export class SessionsRepository {
     if (filters.clubId) {
       whereClauses.push('s.club_id = ?');
       params.push(filters.clubId);
+    }
+    if (filters.sport && filters.sport !== 'all') {
+      whereClauses.push('s.sport = ?');
+      params.push(filters.sport);
     }
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
@@ -267,27 +292,42 @@ export class SessionsRepository {
   }): Promise<void> {
     const { sessionId, input, resolvedPlayers, initialRounds, now } = params;
 
+    const sport: Sport = input.sport ?? 'badminton';
+    const sportConfig = getSportConfig(sport);
+    const scoringMode: ScoringMode = input.scoringMode ?? sportConfig.defaultScoringMode;
+    const scoringConfigJson = serializeScoringConfig(scoringMode, input.scoringConfig);
+    const isMexicano = input.scheduleMode === 'mexicano' ? 1 : 0;
+    const dbScheduleMode = input.scheduleMode === 'mexicano' ? 'americano' : input.scheduleMode;
+    const isRotatingPointsMode =
+      input.scheduleMode === 'americano' || input.scheduleMode === 'mexicano';
+    const targetScore = input.targetScore ?? sportConfig.defaultTargetScore;
+
     const statements: SqlStatement[] = [
       {
         sql: `INSERT INTO sessions (
-                id, club_id, title, status, format, gender_rule, schedule_mode,
+                id, club_id, title, sport, status, format, gender_rule, schedule_mode,
+                is_mexicano, scoring_mode, scoring_config_json,
                 court_count, target_score, total_rounds,
                 skill_balancing, avoid_repeats, fair_bench_rotation, per_court_queue,
                 started_at, ended_at, created_at, updated_at
-              ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
         params: [
           sessionId,
           input.clubId ?? null,
           input.title,
+          sport,
           input.format,
           input.genderRule ?? 'any',
-          input.scheduleMode,
+          dbScheduleMode,
+          isMexicano,
+          scoringMode,
+          scoringConfigJson,
           input.courtCount,
-          input.targetScore ?? (input.scheduleMode === 'americano' ? 24 : 21),
+          targetScore,
           input.totalRounds ?? null,
           input.skillBalancing === false ? 0 : 1,
-          input.scheduleMode === 'americano' || input.avoidRepeats !== false ? 1 : 0,
-          input.scheduleMode === 'americano' || input.fairBenchRotation !== false ? 1 : 0,
+          isRotatingPointsMode || input.avoidRepeats !== false ? 1 : 0,
+          isRotatingPointsMode || input.fairBenchRotation !== false ? 1 : 0,
           input.perCourtQueue ? 1 : 0,
           now,
           now,
@@ -340,14 +380,14 @@ export class SessionsRepository {
     const nextTotalRounds =
       input.totalRounds !== undefined ? input.totalRounds : existing.totalRounds;
     const nextSkillBalancing = input.skillBalancing ?? existing.rules.skillBalancing;
-    const nextAvoidRepeats =
-      existing.scheduleMode === 'americano'
-        ? true
-        : (input.avoidRepeats ?? existing.rules.avoidRepeats);
-    const nextFairBench =
-      existing.scheduleMode === 'americano'
-        ? true
-        : (input.fairBenchRotation ?? existing.rules.fairBenchRotation);
+    const isRotatingPointsMode =
+      existing.scheduleMode === 'americano' || existing.scheduleMode === 'mexicano';
+    const nextAvoidRepeats = isRotatingPointsMode
+      ? true
+      : (input.avoidRepeats ?? existing.rules.avoidRepeats);
+    const nextFairBench = isRotatingPointsMode
+      ? true
+      : (input.fairBenchRotation ?? existing.rules.fairBenchRotation);
 
     let nextEndedAt = existing.endedAt;
     if (input.status === 'completed' && existing.status !== 'completed') {

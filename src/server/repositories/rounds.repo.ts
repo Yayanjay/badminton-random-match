@@ -1,3 +1,4 @@
+import { parseScoringConfigJson } from '../../shared/sports.js';
 import {
   AppError,
   type GeneratedMatch,
@@ -7,6 +8,11 @@ import {
   type RoundDto,
   type RoundStatus,
   type RoundWarning,
+  type ScheduleMode,
+  type ScoringConfig,
+  type ScoringMode,
+  type Sport,
+  type TournamentScoreDetail,
 } from '../../shared/types.js';
 import { buildPlaceholders, type DbAdapter, type SqlStatement } from '../db/adapter.js';
 
@@ -31,6 +37,7 @@ interface MatchRow {
   team_b_p2_id: string | null;
   team_a_score: number | null;
   team_b_score: number | null;
+  score_detail_json: string | null;
   status: MatchStatus;
   updated_at: string;
 }
@@ -49,6 +56,19 @@ function parseWarnings(json: string): RoundWarning[] {
   }
 }
 
+function parseScoreDetail(json: string | null | undefined): TournamentScoreDetail | null {
+  if (!json) return null;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as TournamentScoreDetail;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function mapMatch(row: MatchRow): MatchDto {
   const teamA = row.team_a_p2_id ? [row.team_a_p1_id, row.team_a_p2_id] : [row.team_a_p1_id];
   const teamB = row.team_b_p2_id ? [row.team_b_p1_id, row.team_b_p2_id] : [row.team_b_p1_id];
@@ -60,6 +80,7 @@ function mapMatch(row: MatchRow): MatchDto {
     teamB,
     teamAScore: row.team_a_score !== null ? Number(row.team_a_score) : null,
     teamBScore: row.team_b_score !== null ? Number(row.team_b_score) : null,
+    scoreDetail: parseScoreDetail(row.score_detail_json),
     status: row.status,
     updatedAt: row.updated_at,
   };
@@ -155,7 +176,7 @@ export class RoundsRepository {
       const [chunkMatches, chunkBenches] = await Promise.all([
         this.db.query<MatchRow>(
           `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-                  team_a_score, team_b_score, status, updated_at
+                  team_a_score, team_b_score, score_detail_json, status, updated_at
            FROM matches
            WHERE round_id IN (${placeholders})
            ORDER BY court_number ASC`,
@@ -213,7 +234,7 @@ export class RoundsRepository {
     const [matchRows, benchRows] = await Promise.all([
       this.db.query<MatchRow>(
         `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-                team_a_score, team_b_score, status, updated_at
+                team_a_score, team_b_score, score_detail_json, status, updated_at
          FROM matches
          WHERE round_id = ?
          ORDER BY court_number ASC`,
@@ -441,7 +462,10 @@ export class RoundsRepository {
     roundId: string;
     roundStatus: RoundStatus;
     sessionId: string;
-    scheduleMode: 'round_by_round' | 'full_schedule' | 'americano';
+    sport: Sport;
+    scheduleMode: ScheduleMode;
+    scoringMode: ScoringMode;
+    scoringConfig: ScoringConfig;
     targetScore: number;
     siblingMatches: MatchDto[];
   } | null> {
@@ -449,17 +473,25 @@ export class RoundsRepository {
       MatchRow & {
         round_status: RoundStatus;
         session_id: string;
+        sport: Sport;
         schedule_mode: 'round_by_round' | 'full_schedule' | 'americano';
+        is_mexicano: number;
+        scoring_mode: ScoringMode;
+        scoring_config_json: string;
         target_score: number;
       }
     >(
       `SELECT
         m.id, m.round_id, m.court_number,
         m.team_a_p1_id, m.team_a_p2_id, m.team_b_p1_id, m.team_b_p2_id,
-        m.team_a_score, m.team_b_score, m.status, m.updated_at,
+        m.team_a_score, m.team_b_score, m.score_detail_json, m.status, m.updated_at,
         r.status AS round_status,
         r.session_id AS session_id,
+        s.sport AS sport,
         s.schedule_mode AS schedule_mode,
+        s.is_mexicano AS is_mexicano,
+        s.scoring_mode AS scoring_mode,
+        s.scoring_config_json AS scoring_config_json,
         s.target_score AS target_score
       FROM matches m
       JOIN rounds r ON r.id = m.round_id
@@ -472,19 +504,28 @@ export class RoundsRepository {
 
     const siblings = await this.db.query<MatchRow>(
       `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-              team_a_score, team_b_score, status, updated_at
+              team_a_score, team_b_score, score_detail_json, status, updated_at
        FROM matches
        WHERE round_id = ?
        ORDER BY court_number ASC`,
       [row.round_id],
     );
 
+    const scheduleMode: ScheduleMode =
+      row.schedule_mode === 'americano' && Number(row.is_mexicano ?? 0) === 1
+        ? 'mexicano'
+        : row.schedule_mode;
+    const scoringMode: ScoringMode = row.scoring_mode ?? 'badminton_rally';
+
     return {
       match: mapMatch(row),
       roundId: row.round_id,
       roundStatus: row.round_status,
       sessionId: row.session_id,
-      scheduleMode: row.schedule_mode,
+      sport: row.sport ?? 'badminton',
+      scheduleMode,
+      scoringMode,
+      scoringConfig: parseScoringConfigJson(scoringMode, row.scoring_config_json),
       targetScore: Number(row.target_score),
       siblingMatches: siblings.map(mapMatch),
     };
@@ -496,15 +537,26 @@ export class RoundsRepository {
     sessionId: string;
     teamAScore: number;
     teamBScore: number;
+    matchStatus?: MatchStatus;
+    scoreDetailJson?: string | null;
     newRoundStatus: RoundStatus;
     now: string;
   }): Promise<MatchDto> {
+    const matchStatus: MatchStatus = params.matchStatus ?? 'completed';
+    const scoreDetailJson = params.scoreDetailJson ?? null;
     await this.db.batch([
       {
         sql: `UPDATE matches
-              SET team_a_score = ?, team_b_score = ?, status = 'completed', updated_at = ?
+              SET team_a_score = ?, team_b_score = ?, score_detail_json = ?, status = ?, updated_at = ?
               WHERE id = ?`,
-        params: [params.teamAScore, params.teamBScore, params.now, params.matchId],
+        params: [
+          params.teamAScore,
+          params.teamBScore,
+          scoreDetailJson,
+          matchStatus,
+          params.now,
+          params.matchId,
+        ],
       },
       {
         sql: `UPDATE rounds SET status = ?, updated_at = ? WHERE id = ?`,
@@ -518,7 +570,7 @@ export class RoundsRepository {
 
     const row = await this.db.queryOne<MatchRow>(
       `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
-              team_a_score, team_b_score, status, updated_at
+              team_a_score, team_b_score, score_detail_json, status, updated_at
        FROM matches WHERE id = ?`,
       [params.matchId],
     );

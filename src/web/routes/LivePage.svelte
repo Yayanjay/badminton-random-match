@@ -5,6 +5,8 @@
     Check,
     ChevronDown,
     CircleCheck,
+    Handshake,
+    Info,
     Lock,
     Play,
     Receipt,
@@ -14,12 +16,18 @@
   } from 'lucide-svelte';
   import { api } from '$lib/api/client';
   import { i18n, t } from '$lib/i18n/index.svelte';
+  import {
+    formatTournamentSet,
+    formatTournamentSetsLine,
+    getTourneyFormatShortLabel,
+  } from '$lib/scoring-display';
   import { app } from '$lib/stores/app.svelte';
   import { cn, formatTime } from '$lib/utils';
   import type { CourtQueueSlotDto, MatchDto, RoundDto, SessionPlayerDto } from '$shared/types';
   import ManagePlayersSheet from '$lib/components/ManagePlayersSheet.svelte';
   import ScoreEntrySheet from '$lib/components/ScoreEntrySheet.svelte';
   import Alert from '$lib/components/ui/Alert.svelte';
+  import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import Card from '$lib/components/ui/Card.svelte';
   import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
@@ -41,6 +49,7 @@
 
   const snapshot = $derived(app.activeSnapshot);
   const isPerCourtQueue = $derived(Boolean(snapshot?.session.perCourtQueue));
+  const isTourney = $derived(snapshot?.session.scoringMode === 'padel_tournament');
   const courtSlots = $derived<CourtQueueSlotDto[]>(snapshot?.courtSlots ?? []);
   const freeBench = $derived<string[]>(snapshot?.freeBench ?? []);
   const perCourtRequired = $derived(snapshot?.session.format === 'singles' ? 2 : 4);
@@ -319,15 +328,46 @@
     }
   }
 
+  const sessionMetaLine = $derived.by(() => {
+    if (!snapshot) return '';
+    const s = snapshot.session;
+    const parts: string[] = [t(`sport.${s.sport ?? 'badminton'}`)];
+    if (s.scoringMode === 'padel_tournament') {
+      parts.push(t('setup.scoring_tournament'));
+      const fmtShort = getTourneyFormatShortLabel(s);
+      if (fmtShort) parts.push(fmtShort);
+    } else if (s.perCourtQueue) {
+      parts.push(t('mode.court_queue'));
+      parts.push(t(`format.${s.format}`));
+    } else if (s.scheduleMode === 'mexicano') {
+      parts.push(t('mode.mexicano'));
+    } else if (s.scheduleMode === 'americano') {
+      parts.push(t('mode.americano'));
+    } else {
+      parts.push(t(`format.${s.format}`));
+    }
+    if (!isPerCourtQueue && currentRound) {
+      parts.push(
+        s.totalRounds
+          ? t('live.round_of', { n: currentRound.roundNumber, total: s.totalRounds })
+          : t('live.round', { n: currentRound.roundNumber }),
+      );
+    }
+    return parts.join(' · ');
+  });
+
   async function generateNextRound() {
     if (!snapshot || busy) return;
     nextRoundWarnOpen = false;
     swapSourceId = null;
     busy = true;
     try {
-      await api.generateRound(snapshot.session.id);
+      const res = await api.generateRound(snapshot.session.id);
       selectedRoundIndex = null;
       await app.refreshActiveSession(true);
+      if (snapshot.session.scheduleMode === 'mexicano' && res.round?.roundNumber) {
+        app.toast(t('live.mexicano_toast', { n: res.round.roundNumber }), 'success');
+      }
     } catch (err) {
       app.handleError(err);
     } finally {
@@ -386,23 +426,8 @@
         <h2 class="truncate text-2xl font-bold leading-tight tracking-tight text-foreground">
           {snapshot.session.title}
         </h2>
-        <p class="mt-1 text-sm text-muted-foreground">
-          {#if isPerCourtQueue}
-            {t('mode.court_queue')} · {t(`format.${snapshot.session.format}`)} ·
-            {t(`rule.${snapshot.session.genderRule}`)} ·
-            {snapshot.session.courtCount} {t('setup.courts').toLowerCase()}
-          {:else}
-            {t(`format.${snapshot.session.format}`)} · {t(`rule.${snapshot.session.genderRule}`)} ·
-            {snapshot.session.courtCount} {t('setup.courts').toLowerCase()}
-            {#if currentRound}
-              · {snapshot.session.totalRounds
-                ? t('live.round_of', {
-                    n: currentRound.roundNumber,
-                    total: snapshot.session.totalRounds,
-                  })
-                : t('live.round', { n: currentRound.roundNumber })}
-            {/if}
-          {/if}
+        <p class="mt-1 truncate text-xs text-muted-foreground">
+          {sessionMetaLine}
         </p>
       </div>
 
@@ -416,6 +441,13 @@
         <span class="hidden sm:inline">{t('live.cost')}</span>
       </Button>
     </div>
+
+    {#if !isPerCourtQueue && snapshot.session.scheduleMode === 'mexicano' && currentRound && currentRound.roundNumber >= 2}
+      <p class="flex items-center gap-1.5 px-0.5 text-xs text-muted-foreground">
+        <Info size={14} class="shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span>{t('live.mexicano_hint', { n: currentRound.roundNumber })}</span>
+      </p>
+    {/if}
 
     {#if isPerCourtQueue}
       <!-- PER-COURT QUEUE MODE -->
@@ -453,11 +485,18 @@
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#each courtSlots as slot (slot.courtNumber)}
           {@const match = slot.match}
-          {@const scored = Boolean(match && match.teamAScore !== null && match.teamBScore !== null)}
-          {@const aWon = Boolean(match && scored && (match.teamAScore ?? 0) > (match.teamBScore ?? 0))}
-          {@const bWon = Boolean(match && scored && (match.teamBScore ?? 0) > (match.teamAScore ?? 0))}
-          {@const isPending = slot.roundStatus === 'pending'}
-          {@const isPlaying = slot.roundStatus === 'in_progress'}
+          {@const hasLiveTourney = Boolean(
+            isTourney && match?.scoreDetail && !match.scoreDetail.isComplete && match.scoreDetail.currentGame,
+          )}
+          {@const isCompletedMatch = Boolean(match && match.status === 'completed')}
+          {@const scored = Boolean(
+            match && match.teamAScore !== null && match.teamBScore !== null && (isCompletedMatch || !isTourney),
+          )}
+          {@const isDraw = Boolean(match && scored && match.teamAScore === match.teamBScore)}
+          {@const aWon = Boolean(match && scored && !isDraw && (match.teamAScore ?? 0) > (match.teamBScore ?? 0))}
+          {@const bWon = Boolean(match && scored && !isDraw && (match.teamBScore ?? 0) > (match.teamAScore ?? 0))}
+          {@const isPending = slot.roundStatus === 'pending' && !hasLiveTourney}
+          {@const isPlaying = slot.roundStatus === 'in_progress' || hasLiveTourney}
           {@const isFinal = slot.roundStatus === 'completed'}
           {@const isLockedDuringSwap = Boolean(swapSourceId && isPlaying)}
 
@@ -480,6 +519,11 @@
                 <span class="shrink-0 text-xs font-medium text-warning-foreground">
                   {t('warnings.open_court')}
                 </span>
+              {:else if isDraw}
+                <Badge variant="secondary" class="shrink-0 gap-1">
+                  <Handshake size={12} strokeWidth={2} />
+                  <span>{t('live.draw')}</span>
+                </Badge>
               {:else if isFinal}
                 <span class="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-success-foreground">
                   <Check size={12} strokeWidth={2.5} />
@@ -534,11 +578,31 @@
 
                 <!-- Center Net Column -->
                 <div class="flex flex-col items-center justify-center border-x border-border bg-background px-1">
-                  {#if scored}
+                  {#if hasLiveTourney && match.scoreDetail?.currentGame}
+                    {@const dA = match.scoreDetail.currentGame.displayA}
+                    {@const dB = match.scoreDetail.currentGame.displayB}
+                    <span
+                      class={cn(
+                        'font-extrabold tabular-nums text-foreground',
+                        dA.length >= 2 ? 'text-2xl leading-7' : 'text-[28px] leading-8',
+                      )}
+                    >
+                      {dA}
+                    </span>
+                    <span class="my-0.5 h-px w-5 bg-border" aria-hidden="true"></span>
+                    <span
+                      class={cn(
+                        'font-extrabold tabular-nums text-foreground',
+                        dB.length >= 2 ? 'text-2xl leading-7' : 'text-[28px] leading-8',
+                      )}
+                    >
+                      {dB}
+                    </span>
+                  {:else if scored}
                     <span
                       class={cn(
                         'text-xl font-extrabold leading-tight tabular-nums',
-                        aWon ? 'text-primary' : 'text-muted-foreground',
+                        isDraw ? 'text-foreground' : aWon ? 'text-primary' : 'text-muted-foreground',
                       )}
                     >
                       {match.teamAScore}
@@ -547,7 +611,7 @@
                     <span
                       class={cn(
                         'text-xl font-extrabold leading-tight tabular-nums',
-                        bWon ? 'text-primary' : 'text-muted-foreground',
+                        isDraw ? 'text-foreground' : bWon ? 'text-primary' : 'text-muted-foreground',
                       )}
                     >
                       {match.teamBScore}
@@ -584,6 +648,20 @@
                   {/each}
                 </div>
               </div>
+
+              {#if isTourney && match.scoreDetail && match.scoreDetail.sets.length > 0}
+                <div class="flex flex-wrap items-center gap-x-2 border-t border-border px-3.5 py-2 text-xs font-medium text-muted-foreground tabular-nums">
+                  {#each match.scoreDetail.sets as s, sIdx (s.setNumber)}
+                    {@const chip = formatTournamentSet(s)}
+                    {#if sIdx > 0}
+                      <span aria-hidden="true">{' · '}</span>
+                    {/if}
+                    <span class={chip.isComplete ? 'font-semibold text-foreground' : ''}>
+                      {chip.text}
+                    </span>
+                  {/each}
+                </div>
+              {/if}
 
               <!-- Independent Host Footer -->
               {#if app.isHost}
@@ -729,23 +807,33 @@
             <div class="divide-y divide-border border-t border-border">
               {#each completedCourtMatches as item (item.match.id)}
                 {@const scored = item.match.teamAScore !== null && item.match.teamBScore !== null}
-                {@const aWon = scored && (item.match.teamAScore ?? 0) > (item.match.teamBScore ?? 0)}
-                {@const bWon = scored && (item.match.teamBScore ?? 0) > (item.match.teamAScore ?? 0)}
+                {@const isDraw = scored && item.match.teamAScore === item.match.teamBScore}
+                {@const aWon = scored && !isDraw && (item.match.teamAScore ?? 0) > (item.match.teamBScore ?? 0)}
+                {@const bWon = scored && !isDraw && (item.match.teamBScore ?? 0) > (item.match.teamAScore ?? 0)}
+                {@const setsLine = isTourney ? formatTournamentSetsLine(item.match.scoreDetail) : ''}
                 {#if app.isHost}
                   <button
                     type="button"
                     class="flex min-h-[56px] w-full flex-col gap-1 px-4 py-2.5 text-left transition-colors hover:bg-muted/40"
                     onclick={() => (scoreMatch = item.match)}
                   >
-                    <span class="text-xs font-semibold text-muted-foreground tabular-nums">
-                      {t('live.court', { n: item.courtNumber })} · {t('live.match_num', { n: item.courtMatchNumber })}
-                    </span>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-semibold text-muted-foreground tabular-nums">
+                        {t('live.court', { n: item.courtNumber })} · {t('live.match_num', { n: item.courtMatchNumber })}
+                      </span>
+                      {#if isDraw}
+                        <Badge variant="secondary" class="gap-1">
+                          <Handshake size={12} strokeWidth={2} />
+                          <span>{t('live.draw')}</span>
+                        </Badge>
+                      {/if}
+                    </div>
                     <div class="flex w-full items-center justify-between gap-2 text-sm">
                       <span class={cn('min-w-0 flex-1 truncate font-medium', aWon ? 'font-semibold text-primary' : 'text-foreground')}>
                         {item.match.teamA.map(playerName).join(' & ')}
                       </span>
                       <span class="shrink-0 rounded bg-muted px-2 py-0.5 text-xs font-bold tabular-nums">
-                        {scored ? `${item.match.teamAScore}–${item.match.teamBScore}` : t('live.vs')}
+                        {setsLine || (scored ? `${item.match.teamAScore}–${item.match.teamBScore}` : t('live.vs'))}
                       </span>
                       <span class={cn('min-w-0 flex-1 truncate text-right font-medium', bWon ? 'font-semibold text-primary' : 'text-foreground')}>
                         {item.match.teamB.map(playerName).join(' & ')}
@@ -754,15 +842,23 @@
                   </button>
                 {:else}
                   <div class="flex min-h-[56px] flex-col gap-1 px-4 py-2.5">
-                    <span class="text-xs font-semibold text-muted-foreground tabular-nums">
-                      {t('live.court', { n: item.courtNumber })} · {t('live.match_num', { n: item.courtMatchNumber })}
-                    </span>
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="text-xs font-semibold text-muted-foreground tabular-nums">
+                        {t('live.court', { n: item.courtNumber })} · {t('live.match_num', { n: item.courtMatchNumber })}
+                      </span>
+                      {#if isDraw}
+                        <Badge variant="secondary" class="gap-1">
+                          <Handshake size={12} strokeWidth={2} />
+                          <span>{t('live.draw')}</span>
+                        </Badge>
+                      {/if}
+                    </div>
                     <div class="flex w-full items-center justify-between gap-2 text-sm">
                       <span class={cn('min-w-0 flex-1 truncate font-medium', aWon ? 'font-semibold text-primary' : 'text-foreground')}>
                         {item.match.teamA.map(playerName).join(' & ')}
                       </span>
                       <span class="shrink-0 rounded bg-muted px-2 py-0.5 text-xs font-bold tabular-nums">
-                        {scored ? `${item.match.teamAScore}–${item.match.teamBScore}` : t('live.vs')}
+                        {setsLine || (scored ? `${item.match.teamAScore}–${item.match.teamBScore}` : t('live.vs'))}
                       </span>
                       <span class={cn('min-w-0 flex-1 truncate text-right font-medium', bWon ? 'font-semibold text-primary' : 'text-foreground')}>
                         {item.match.teamB.map(playerName).join(' & ')}
@@ -858,28 +954,46 @@
       {#if currentRound}
         <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
           {#each currentRound.matches as match (match.id)}
-            {@const scored = match.teamAScore !== null && match.teamBScore !== null}
-            {@const aWon = scored && (match.teamAScore ?? 0) > (match.teamBScore ?? 0)}
-            {@const bWon = scored && (match.teamBScore ?? 0) > (match.teamAScore ?? 0)}
+            {@const hasLiveTourney = Boolean(
+              isTourney && match.scoreDetail && !match.scoreDetail.isComplete && match.scoreDetail.currentGame,
+            )}
+            {@const isCompletedMatch = match.status === 'completed'}
+            {@const scored =
+              match.teamAScore !== null && match.teamBScore !== null && (isCompletedMatch || !isTourney)}
+            {@const isDraw = scored && match.teamAScore === match.teamBScore}
+            {@const aWon = scored && !isDraw && (match.teamAScore ?? 0) > (match.teamBScore ?? 0)}
+            {@const bWon = scored && !isDraw && (match.teamBScore ?? 0) > (match.teamAScore ?? 0)}
             {@const isFallback = fallbackCourtNumbers.has(match.courtNumber)}
 
             <Card class="overflow-hidden">
               <!-- Header -->
-              <div class="flex h-10 items-center justify-between border-b border-border px-3.5">
+              <div class="flex h-10 items-center justify-between gap-2 border-b border-border px-3.5">
                 <span class="text-sm font-semibold text-foreground">
                   {t('live.court', { n: match.courtNumber })}
                 </span>
-                <span class="text-xs font-medium text-muted-foreground">
-                  {#if isFallback}
+                {#if isFallback}
+                  <span class="text-xs font-medium text-warning-foreground">
                     {t('warnings.open_court')}
-                  {:else if match.status === 'completed'}
+                  </span>
+                {:else if isDraw}
+                  <Badge variant="secondary" class="gap-1">
+                    <Handshake size={12} strokeWidth={2} />
+                    <span>{t('live.draw')}</span>
+                  </Badge>
+                {:else if isCompletedMatch}
+                  <span class="text-xs font-medium text-muted-foreground">
                     {t('live.status_done')}
-                  {:else if currentRound.status === 'in_progress'}
-                    {t('live.status_playing')}
-                  {:else}
+                  </span>
+                {:else if hasLiveTourney || currentRound.status === 'in_progress'}
+                  <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary">
+                    <span class="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true"></span>
+                    <span>{t('live.status_playing')}</span>
+                  </span>
+                {:else}
+                  <span class="text-xs font-medium text-muted-foreground">
                     {t('live.status_pending')}
-                  {/if}
-                </span>
+                  </span>
+                {/if}
               </div>
 
               <!-- 3-Column Court-Line Match Body -->
@@ -913,11 +1027,31 @@
 
                 <!-- Center Net Column -->
                 <div class="flex flex-col items-center justify-center border-x border-border bg-background px-1">
-                  {#if scored}
+                  {#if hasLiveTourney && match.scoreDetail?.currentGame}
+                    {@const dA = match.scoreDetail.currentGame.displayA}
+                    {@const dB = match.scoreDetail.currentGame.displayB}
+                    <span
+                      class={cn(
+                        'font-extrabold tabular-nums text-foreground',
+                        dA.length >= 2 ? 'text-2xl leading-7' : 'text-[28px] leading-8',
+                      )}
+                    >
+                      {dA}
+                    </span>
+                    <span class="my-0.5 h-px w-5 bg-border" aria-hidden="true"></span>
+                    <span
+                      class={cn(
+                        'font-extrabold tabular-nums text-foreground',
+                        dB.length >= 2 ? 'text-2xl leading-7' : 'text-[28px] leading-8',
+                      )}
+                    >
+                      {dB}
+                    </span>
+                  {:else if scored}
                     <span
                       class={cn(
                         'text-xl font-extrabold leading-tight tabular-nums',
-                        aWon ? 'text-primary' : 'text-muted-foreground',
+                        isDraw ? 'text-foreground' : aWon ? 'text-primary' : 'text-muted-foreground',
                       )}
                     >
                       {match.teamAScore}
@@ -926,7 +1060,7 @@
                     <span
                       class={cn(
                         'text-xl font-extrabold leading-tight tabular-nums',
-                        bWon ? 'text-primary' : 'text-muted-foreground',
+                        isDraw ? 'text-foreground' : bWon ? 'text-primary' : 'text-muted-foreground',
                       )}
                     >
                       {match.teamBScore}
@@ -964,6 +1098,20 @@
                 </div>
               </div>
 
+              {#if isTourney && match.scoreDetail && match.scoreDetail.sets.length > 0}
+                <div class="flex flex-wrap items-center gap-x-2 border-t border-border px-3.5 py-2 text-xs font-medium text-muted-foreground tabular-nums">
+                  {#each match.scoreDetail.sets as s, sIdx (s.setNumber)}
+                    {@const chip = formatTournamentSet(s)}
+                    {#if sIdx > 0}
+                      <span aria-hidden="true">{' · '}</span>
+                    {/if}
+                    <span class={chip.isComplete ? 'font-semibold text-foreground' : ''}>
+                      {chip.text}
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+
               <!-- Host Score Footer -->
               {#if app.isHost}
                 <div class="border-t border-border bg-card p-2">
@@ -973,7 +1121,7 @@
                     class="w-full"
                     onclick={() => (scoreMatch = match)}
                   >
-                    {scored ? t('live.edit_score') : t('live.enter_score')}
+                    {scored || hasLiveTourney ? t('live.edit_score') : t('live.enter_score')}
                   </Button>
                 </div>
               {/if}
@@ -1079,6 +1227,9 @@
     open={scoreMatch !== null}
     match={scoreMatch}
     {playersMap}
+    sport={snapshot.session.sport ?? 'badminton'}
+    scoringMode={snapshot.session.scoringMode ?? 'badminton_rally'}
+    scoringConfig={snapshot.session.scoringConfig ?? {}}
     scheduleMode={snapshot.session.scheduleMode}
     targetScore={snapshot.session.targetScore}
     onClose={() => (scoreMatch = null)}

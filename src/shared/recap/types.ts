@@ -1,4 +1,4 @@
-import type { ScheduleMode, SessionFormat } from '../types.js';
+import type { ScheduleMode, ScoringMode, SessionFormat, Sport } from '../types.js';
 
 export const RECAP_CANVAS_WIDTH = 1080;
 export const RECAP_CANVAS_HEIGHT = 1920; // Strictly 9:16 (Instagram Story / WhatsApp Status)
@@ -26,6 +26,7 @@ export interface RecapMatchItem {
   pointsAgainst: number;
   margin: number; // pointsFor - pointsAgainst
   partnerId: string | null; // null in Singles
+  setScoreLabel?: string; // Compact set score for Tournament Padel (e.g. '6-4' or '2-1')
 }
 
 export interface RecapPartnerHighlight {
@@ -43,6 +44,7 @@ export interface RecapMatchHighlight {
   margin: number;
   roundNumber: number;
   courtNumber: number;
+  scoreLabel?: string;
 }
 
 export interface PlayerSessionRecap {
@@ -53,12 +55,14 @@ export interface PlayerSessionRecap {
   sessionTitle: string;
   sessionDateIso: string;
   durationMinutes: number | null;
+  sport: Sport;
+  scoringMode: ScoringMode;
   format: SessionFormat;
   scheduleMode: ScheduleMode;
   perCourtQueue: boolean;
   courtCount: number;
 
-  // Hero stats (badminton's Distance / Pace / Elevation equivalents)
+  // Hero stats
   gamesPlayed: number;
   wins: number;
   losses: number;
@@ -69,6 +73,14 @@ export interface PlayerSessionRecap {
   pointDiff: number;
   avgPointsPerMatch: number; // 1-decimal rounded
   americanoPoints: number | null;
+
+  // Tournament Padel metrics (present when scoringMode === 'padel_tournament')
+  setsWon?: number;
+  setsLost?: number;
+  setDiff?: number;
+  gamesWon?: number;
+  gamesLost?: number;
+  gameDiff?: number;
 
   // Form & Streaks
   matches: RecapMatchItem[];

@@ -1,4 +1,21 @@
 import {
+  MAX_SCORE_DETAIL_BYTES,
+  parseQuickSetScores,
+  validateTournamentScoreDetail,
+} from './scoring/padel-tourney.js';
+import {
+  getSportConfig,
+  hasForbiddenProtoKey,
+  isPlainObject,
+  isScoringMode,
+  isSport,
+  parseStrictScoringConfigJson,
+  resolveSessionScoringForCreate,
+  utf8ByteLength,
+  validateScoringModeForSport,
+  validateSport,
+} from './sports.js';
+import {
   AppError,
   type AddSessionPlayerInput,
   type BackupClubRow,
@@ -21,19 +38,24 @@ import {
   type Gender,
   type GenderRule,
   type MatchStatus,
+  type PadelTournamentConfig,
   type PaymentAccountType,
+  type QuickSetInput,
   type RoundStatus,
   type ScheduleMode,
+  type ScoringConfig,
+  type ScoringMode,
   type SessionFormat,
   type SessionPlayerSeedInput,
   type SessionPlayerStatus,
   type SessionStatus,
   type SetSessionPaymentAccountsInput,
   type ShuttlecockMode,
+  type Sport,
   type SwapPlayersInput,
+  type TournamentScoreDetail,
   type UpdateClubInput,
   type UpdateExpenseParticipantInput,
-  type UpdateMatchScoreInput,
   type UpdatePaymentAccountInput,
   type UpdatePlayerInput,
   type UpdateSessionInput,
@@ -48,7 +70,7 @@ const GENDERS = new Set<string>(['M', 'F']);
 const SESSION_STATUSES = new Set<string>(['active', 'completed']);
 const FORMATS = new Set<string>(['doubles', 'singles']);
 const GENDER_RULES = new Set<string>(['any', 'mixed', 'mens', 'womens']);
-const SCHEDULE_MODES = new Set<string>(['round_by_round', 'full_schedule', 'americano']);
+const SCHEDULE_MODES = new Set<string>(['round_by_round', 'full_schedule', 'americano', 'mexicano']);
 const SP_STATUSES = new Set<string>(['active', 'resting', 'left']);
 const ROUND_STATUSES = new Set<string>(['pending', 'in_progress', 'completed']);
 const MATCH_STATUSES = new Set<string>(['pending', 'completed']);
@@ -100,6 +122,16 @@ function parseCurrency(v: unknown, field = 'currency'): string {
   return trimmed;
 }
 
+// --- Sport Query Helper ---
+
+export function parseSportFilterQuery(raw: string | undefined): Sport | 'all' {
+  if (raw === undefined || raw === '') return 'all';
+  if (raw === 'all' || raw === 'badminton' || raw === 'padel') {
+    return raw;
+  }
+  failValidation('sport must be "badminton", "padel", or "all".', { field: 'sport' });
+}
+
 // --- Clubs ---
 
 export function validateCreateClub(body: unknown): CreateClubInput {
@@ -111,7 +143,11 @@ export function validateCreateClub(body: unknown): CreateClubInput {
     body.defaultCurrency !== undefined
       ? parseCurrency(body.defaultCurrency, 'defaultCurrency')
       : 'IDR';
-  return { name: body.name.trim(), defaultCurrency };
+  const defaultSport: Sport =
+    body.defaultSport !== undefined
+      ? validateSport(body.defaultSport, 'defaultSport')
+      : 'badminton';
+  return { name: body.name.trim(), defaultCurrency, defaultSport };
 }
 
 export function validateUpdateClub(body: unknown): UpdateClubInput {
@@ -125,6 +161,9 @@ export function validateUpdateClub(body: unknown): UpdateClubInput {
   }
   if (body.defaultCurrency !== undefined) {
     out.defaultCurrency = parseCurrency(body.defaultCurrency, 'defaultCurrency');
+  }
+  if (body.defaultSport !== undefined) {
+    out.defaultSport = validateSport(body.defaultSport, 'defaultSport');
   }
   if (Object.keys(out).length === 0) {
     failValidation('At least one field must be provided to update a club.');
@@ -240,7 +279,10 @@ function validateSessionPlayerSeed(item: unknown, index: number): SessionPlayerS
   return { playerId, displayName, gender, skillLevel };
 }
 
-export function validateCreateSession(body: unknown): CreateSessionInput {
+export function validateCreateSession(
+  body: unknown,
+  opts?: { defaultSport?: Sport },
+): CreateSessionInput {
   if (!isRecord(body)) failValidation('Request body must be a JSON object.');
 
   let clubId: string | null = null;
@@ -254,6 +296,14 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
   if (!isNonEmptyString(body.title, 1, 100)) {
     failValidation('Session title must be 1 to 100 characters.', { field: 'title' });
   }
+
+  const { sport, scoringMode, scoringConfig } = resolveSessionScoringForCreate({
+    sport: body.sport,
+    defaultSport: opts?.defaultSport ?? 'badminton',
+    scoringMode: body.scoringMode,
+    scoringConfig: body.scoringConfig,
+  });
+
   if (typeof body.format !== 'string' || !FORMATS.has(body.format)) {
     failValidation('format must be "doubles" or "singles".', { field: 'format' });
   }
@@ -268,17 +318,26 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
   const genderRule = genderRuleRaw as GenderRule;
 
   if (typeof body.scheduleMode !== 'string' || !SCHEDULE_MODES.has(body.scheduleMode)) {
-    failValidation('scheduleMode must be "round_by_round", "full_schedule", or "americano".', {
-      field: 'scheduleMode',
-    });
+    failValidation(
+      'scheduleMode must be "round_by_round", "full_schedule", "americano", or "mexicano".',
+      { field: 'scheduleMode' },
+    );
   }
   const scheduleMode = body.scheduleMode as ScheduleMode;
+
+  if (scheduleMode === 'mexicano' && format !== 'doubles') {
+    failValidation('Mexicano mode requires doubles format.', {
+      field: 'format',
+      scheduleMode,
+    });
+  }
 
   if (!isIntInRange(body.courtCount, 1, 6)) {
     failValidation('courtCount must be an integer between 1 and 6.', { field: 'courtCount' });
   }
 
-  const targetScore = body.targetScore ?? (scheduleMode === 'americano' ? 24 : 21);
+  const defaultTarget = getSportConfig(sport).defaultTargetScore;
+  const targetScore = body.targetScore ?? defaultTarget;
   if (!isIntInRange(targetScore, 1, 99)) {
     failValidation('targetScore must be an integer between 1 and 99.', { field: 'targetScore' });
   }
@@ -311,8 +370,8 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
   let avoidRepeats = parseBool(body.avoidRepeats, true, 'avoidRepeats');
   let fairBenchRotation = parseBool(body.fairBenchRotation, true, 'fairBenchRotation');
 
-  // Americano forces avoidRepeats and fairBenchRotation ON
-  if (scheduleMode === 'americano') {
+  // Americano and Mexicano force avoidRepeats and fairBenchRotation ON
+  if (scheduleMode === 'americano' || scheduleMode === 'mexicano') {
     avoidRepeats = true;
     fairBenchRotation = true;
   }
@@ -334,9 +393,12 @@ export function validateCreateSession(body: unknown): CreateSessionInput {
   return {
     clubId,
     title: body.title.trim(),
+    sport,
     format,
     genderRule,
     scheduleMode,
+    scoringMode,
+    scoringConfig,
     courtCount: body.courtCount,
     targetScore,
     totalRounds,
@@ -475,7 +537,11 @@ export function validateSwapPlayers(body: unknown): SwapPlayersInput {
   return { playerAId, playerBId };
 }
 
-export function validateUpdateMatchScore(body: unknown): UpdateMatchScoreInput {
+export function validateUpdateMatchScore(body: unknown): {
+  teamAScore: number;
+  teamBScore: number;
+  allowAmericanoOverride: boolean;
+} {
   if (!isRecord(body)) failValidation('Request body must be a JSON object.');
   if (!isIntInRange(body.teamAScore, 0, 99)) {
     failValidation('teamAScore must be an integer between 0 and 99.', { field: 'teamAScore' });
@@ -497,6 +563,66 @@ export function validateUpdateMatchScore(body: unknown): UpdateMatchScoreInput {
     teamBScore: body.teamBScore,
     allowAmericanoOverride,
   };
+}
+
+const TOURNAMENT_PATCH_ALLOWED_KEYS = new Set<string>(['scoreDetail', 'quickSets']);
+
+export function validateTournamentScorePatch(
+  body: unknown,
+  config: PadelTournamentConfig,
+): TournamentScoreDetail {
+  if (!isPlainObject(body)) {
+    failValidation('Request body must be a plain JSON object.');
+  }
+  if (hasForbiddenProtoKey(body)) {
+    failValidation('Request body contains forbidden property name.');
+  }
+  for (const key of Object.getOwnPropertyNames(body)) {
+    if (!TOURNAMENT_PATCH_ALLOWED_KEYS.has(key)) {
+      failValidation(`Unknown key "${key}" in tournament score payload.`, { field: key });
+    }
+  }
+
+  const hasScoreDetail = body.scoreDetail !== undefined;
+  const hasQuickSets = body.quickSets !== undefined;
+
+  if (hasScoreDetail === hasQuickSets) {
+    failValidation(
+      'Tournament score update must provide exactly one of scoreDetail or quickSets.',
+    );
+  }
+
+  if (hasScoreDetail) {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(body.scoreDetail);
+    } catch {
+      failValidation('scoreDetail must be serializable JSON.', { field: 'scoreDetail' });
+    }
+    if (utf8ByteLength(serialized) > MAX_SCORE_DETAIL_BYTES) {
+      failValidation(`scoreDetail exceeds maximum size of ${MAX_SCORE_DETAIL_BYTES} bytes.`, {
+        field: 'scoreDetail',
+        maxBytes: MAX_SCORE_DETAIL_BYTES,
+      });
+    }
+    try {
+      return validateTournamentScoreDetail(body.scoreDetail, config);
+    } catch (err) {
+      if (err instanceof AppError && err.code === 'VALIDATION_ERROR') throw err;
+      failValidation(err instanceof Error ? err.message : 'Invalid scoreDetail.');
+    }
+  }
+
+  // quickSets
+  if (!Array.isArray(body.quickSets) || body.quickSets.length < 1 || body.quickSets.length > 3) {
+    failValidation('quickSets must be an array of 1 to 3 set entries.', { field: 'quickSets' });
+  }
+  try {
+    return parseQuickSetScores(body.quickSets as QuickSetInput[], config);
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'VALIDATION_ERROR') throw err;
+    failValidation(err instanceof Error ? err.message : 'Invalid quickSets.');
+  }
 }
 
 // --- Expenses & Deterministic Cost Splitting ---
@@ -858,9 +984,10 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       schemaVersion: raw.schemaVersion,
     });
   }
-  if (raw.app !== 'badminton-random-match') {
+  if (raw.app !== 'badminton-random-match' && raw.app !== 'courtmatch') {
     failBackup('Invalid backup app identifier.');
   }
+  const appId = raw.app as 'courtmatch' | 'badminton-random-match';
   if (typeof raw.exportedAt !== 'string' || raw.exportedAt.trim().length === 0) {
     failBackup('Backup exportedAt must be a non-empty ISO timestamp string.');
   }
@@ -894,10 +1021,18 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
     const id = reqStr(r, 'id', ctx, 1, 128);
     if (clubIds.has(id)) failBackup(`Duplicate club id: ${id}`);
     clubIds.add(id);
+    let default_sport: Sport = 'badminton';
+    if (r.default_sport !== undefined) {
+      if (!isSport(r.default_sport)) {
+        failBackup(`${ctx}.default_sport must be "badminton" or "padel".`);
+      }
+      default_sport = r.default_sport;
+    }
     return {
       id,
       name: reqStr(r, 'name', ctx, 1, 80),
       default_currency: reqStr(r, 'default_currency', ctx, 1, 8),
+      default_sport,
       created_at: reqStr(r, 'created_at', ctx, 1, 64),
       updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
     };
@@ -929,6 +1064,10 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
 
   // 3. sessions
   const sessionIds = new Set<string>();
+  const sessionScoringMeta = new Map<
+    string,
+    { scoringMode: ScoringMode; scoringConfig: ScoringConfig }
+  >();
   const sessions: BackupSessionRow[] = (raw.data.sessions as unknown[]).map((r, i) => {
     const ctx = `data.sessions[${i}]`;
     if (!isRecord(r)) failBackup(`${ctx} must be an object.`);
@@ -939,20 +1078,90 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
     if (club_id !== null && !clubIds.has(club_id)) {
       failBackup(`${ctx}.club_id references unknown club: ${club_id}`);
     }
+    const format = reqEnum<SessionFormat>(r, 'format', ctx, FORMATS);
     const per_court_queue: 0 | 1 =
       r.per_court_queue === undefined ? 0 : reqBool01(r, 'per_court_queue', ctx);
     const payment_accounts_customized: 0 | 1 =
       r.payment_accounts_customized === undefined
         ? 0
         : reqBool01(r, 'payment_accounts_customized', ctx);
+
+    let sport: Sport = 'badminton';
+    if (r.sport !== undefined) {
+      if (!isSport(r.sport)) {
+        failBackup(`${ctx}.sport must be "badminton" or "padel".`);
+      }
+      sport = r.sport;
+    }
+
+    const rawScheduleMode = reqEnum<ScheduleMode>(r, 'schedule_mode', ctx, SCHEDULE_MODES);
+    let schedule_mode: ScheduleMode = rawScheduleMode;
+    let is_mexicano: 0 | 1 = r.is_mexicano === undefined ? 0 : reqBool01(r, 'is_mexicano', ctx);
+    if (rawScheduleMode === 'mexicano') {
+      schedule_mode = 'americano';
+      is_mexicano = 1;
+    }
+    if (is_mexicano === 1) {
+      if (schedule_mode !== 'americano') {
+        failBackup(`${ctx}.is_mexicano requires schedule_mode "americano" or "mexicano".`);
+      }
+      if (format !== 'doubles') {
+        failBackup(`${ctx} mexicano session requires doubles format.`);
+      }
+      if (per_court_queue === 1) {
+        failBackup(`${ctx} mexicano session cannot enable per_court_queue.`);
+      }
+    }
+
+    let scoring_mode: ScoringMode = 'badminton_rally';
+    if (r.scoring_mode !== undefined) {
+      if (!isScoringMode(r.scoring_mode)) {
+        failBackup(`${ctx}.scoring_mode has an invalid value.`);
+      }
+      scoring_mode = r.scoring_mode;
+    }
+    try {
+      validateScoringModeForSport(sport, scoring_mode, `${ctx}.scoring_mode`);
+    } catch (err) {
+      failBackup(err instanceof Error ? err.message : `${ctx} sport/scoring_mode mismatch.`);
+    }
+
+    let rawScoringConfigJson = '{}';
+    if (r.scoring_config_json !== undefined) {
+      if (typeof r.scoring_config_json !== 'string') {
+        failBackup(`${ctx}.scoring_config_json must be a string.`);
+      }
+      rawScoringConfigJson = r.scoring_config_json;
+    }
+
+    let scoringConfig: ScoringConfig;
+    let canonicalScoringConfigJson: string;
+    try {
+      const parsedCfg = parseStrictScoringConfigJson(
+        scoring_mode,
+        rawScoringConfigJson,
+        `${ctx}.scoring_config_json`,
+      );
+      scoringConfig = parsedCfg.config;
+      canonicalScoringConfigJson = parsedCfg.canonicalJson;
+    } catch (err) {
+      failBackup(err instanceof Error ? err.message : `${ctx}.scoring_config_json is invalid.`);
+    }
+
+    sessionScoringMeta.set(id, { scoringMode: scoring_mode, scoringConfig });
+
     return {
       id,
       club_id,
       title: reqStr(r, 'title', ctx, 1, 100),
+      sport,
       status: reqEnum<SessionStatus>(r, 'status', ctx, SESSION_STATUSES),
-      format: reqEnum<SessionFormat>(r, 'format', ctx, FORMATS),
+      format,
       gender_rule: reqEnum<GenderRule>(r, 'gender_rule', ctx, GENDER_RULES),
-      schedule_mode: reqEnum<ScheduleMode>(r, 'schedule_mode', ctx, SCHEDULE_MODES),
+      schedule_mode,
+      is_mexicano,
+      scoring_mode,
+      scoring_config_json: canonicalScoringConfigJson,
       court_count: reqInt(r, 'court_count', ctx, 1, 6),
       target_score: reqInt(r, 'target_score', ctx, 1, 99),
       total_rounds: optInt(r, 'total_rounds', ctx, 1, 20),
@@ -1084,6 +1293,41 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
     checkSpRef(team_b_p1_id, 'team_b_p1_id');
     checkSpRef(team_b_p2_id, 'team_b_p2_id');
 
+    let score_detail_json: string | null = null;
+    if (r.score_detail_json !== undefined && r.score_detail_json !== null) {
+      if (typeof r.score_detail_json !== 'string') {
+        failBackup(`${ctx}.score_detail_json must be a string or null.`);
+      }
+      if (utf8ByteLength(r.score_detail_json) > MAX_SCORE_DETAIL_BYTES) {
+        failBackup(
+          `${ctx}.score_detail_json exceeds maximum size of ${MAX_SCORE_DETAIL_BYTES} bytes.`,
+        );
+      }
+      const parentMeta = roundSessionId ? sessionScoringMeta.get(roundSessionId) : undefined;
+      if (!parentMeta || parentMeta.scoringMode !== 'padel_tournament') {
+        failBackup(
+          `${ctx}.score_detail_json is only valid when parent session uses padel_tournament scoring.`,
+        );
+      }
+      let parsedDetail: unknown;
+      try {
+        parsedDetail = JSON.parse(r.score_detail_json);
+      } catch {
+        failBackup(`${ctx}.score_detail_json must be valid JSON.`);
+      }
+      try {
+        const canonical = validateTournamentScoreDetail(
+          parsedDetail,
+          parentMeta.scoringConfig as PadelTournamentConfig,
+        );
+        score_detail_json = JSON.stringify(canonical);
+      } catch (err) {
+        failBackup(
+          err instanceof Error ? err.message : `${ctx}.score_detail_json is invalid.`,
+        );
+      }
+    }
+
     return {
       id,
       round_id,
@@ -1094,6 +1338,7 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       team_b_p2_id,
       team_a_score: optInt(r, 'team_a_score', ctx, 0, 99),
       team_b_score: optInt(r, 'team_b_score', ctx, 0, 99),
+      score_detail_json,
       status: reqEnum<MatchStatus>(r, 'status', ctx, MATCH_STATUSES),
       updated_at: reqStr(r, 'updated_at', ctx, 1, 64),
     };
@@ -1309,7 +1554,7 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
   return {
     schemaVersion: 1,
     exportedAt: raw.exportedAt,
-    app: 'badminton-random-match',
+    app: appId,
     data: {
       clubs,
       players,

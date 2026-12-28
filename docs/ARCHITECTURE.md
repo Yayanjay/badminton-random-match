@@ -1349,5 +1349,430 @@ export interface SetSessionPaymentAccountsInput {
   - **Insert (forward FK):** Insert `payment_accounts` before `session_payment_accounts`, and insert `session_payment_accounts` after both `sessions` and `payment_accounts`.
   - **Referential Validation (`validateBackupEnvelope`):** Every `session_payment_accounts.session_id` must exist in `data.sessions`, and every `session_payment_accounts.payment_account_id` must exist in `data.paymentAccounts`; reject malformed or oversized (`> 20` accounts) payloads with `400 BACKUP_INVALID` before mutating the DB.
 
+---
+
+## 14. CourtMatch Multi-Sport Architecture — Badminton + Padel (`ZAY-65`)
+
+Extends the application (rebranded in the UI as **CourtMatch**, while keeping the GitHub repo slug and production Cloudflare Workers URL unchanged to preserve shared `/leaderboard/:clubId` links) into a multi-sport racket platform supporting **Badminton** and **Padel** (both **Social Padel** and **Tournament Padel** scoring), **Mexicano** matchmaking, per-club `default_sport`, sport-filtered leaderboards/history, and 100% backward-compatible Backup v1 files.
+
+### 14.1 Architectural Principles & Non-Breaking Constraints
+1. **Zero Table Rebuilds on Cloudflare D1 / SQLite:** Because `session_players`, `rounds`, `session_expenses`, and `session_payment_accounts` reference `sessions(id) ON DELETE CASCADE`—and Cloudflare D1 does not honor `PRAGMA foreign_keys = OFF` inside migration transactions—`migrations/0004_multi_sport_padel.sql` MUST be **100% additive** (`ALTER TABLE ... ADD COLUMN` + `CREATE INDEX IF NOT EXISTS`). Never `DROP TABLE sessions`.
+2. **Legacy `schedule_mode` CHECK Compatibility (`is_mexicano`):** `0001_initial_schema.sql` enforces `CHECK (schedule_mode IN ('round_by_round', 'full_schedule', 'americano'))`. Following the exact additive pattern established by `0002_per_court_queue.sql`, Mexicano is persisted as `schedule_mode = 'americano'` + `is_mexicano = 1`, and projected cleanly as `scheduleMode: 'mexicano'` across all TypeScript DTOs, API payloads, matchmaking, and UI layers.
+3. **Adaptive Cost Splitter Without Column Renames:** `session_expenses.shuttlecock_mode`, `shuttlecock_qty`, and `shuttlecock_unit_price` remain untouched in SQLite/D1 and Backup v1. The frontend maps labels dynamically from `session.sport` (`badminton` → Shuttlecock / pcs or tube; `padel` → Padel Balls / pcs or can, with `extra_fee` usable for racket rental).
+4. **Zero Regression to Host-Only Privacy:** All 6 payment-account endpoints and `/api/backup/*` remain strictly gated by `deps.hostGuard` + `Cache-Control: no-store`. Public GETs (`/api/clubs`, `/api/sessions`, `/api/sessions/:id`, `/api/stats/leaderboard`) never leak payment-account fields.
+
+### 14.2 Database Migration (`migrations/0004_multi_sport_padel.sql`)
+
+Compatible with both **Cloudflare D1** and **VPS SQLite 3 (`better-sqlite3` WAL)**:
+
+```sql
+-- 0004_multi_sport_padel.sql
+-- Adds multi-sport support (Badminton + Padel), Mexicano mode, Social & Tournament Padel scoring.
+-- Strictly additive (zero table rebuilds) for safe D1 + SQLite WAL upgrades.
+
+ALTER TABLE clubs
+  ADD COLUMN default_sport TEXT NOT NULL DEFAULT 'badminton'
+  CHECK (default_sport IN ('badminton', 'padel'));
+
+ALTER TABLE sessions
+  ADD COLUMN sport TEXT NOT NULL DEFAULT 'badminton'
+  CHECK (sport IN ('badminton', 'padel'));
+
+ALTER TABLE sessions
+  ADD COLUMN is_mexicano INTEGER NOT NULL DEFAULT 0
+  CHECK (is_mexicano IN (0, 1));
+
+ALTER TABLE sessions
+  ADD COLUMN scoring_mode TEXT NOT NULL DEFAULT 'badminton_rally'
+  CHECK (scoring_mode IN ('badminton_rally', 'padel_social', 'padel_tournament'));
+
+ALTER TABLE sessions
+  ADD COLUMN scoring_config_json TEXT NOT NULL DEFAULT '{}';
+
+ALTER TABLE matches
+  ADD COLUMN score_detail_json TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_sessions_club_sport
+  ON sessions(club_id, sport, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_sport_date
+  ON sessions(sport, started_at DESC);
+```
+
+#### Column Semantics & Existing Data Defaults
+- All pre-existing `clubs` automatically receive `default_sport = 'badminton'`.
+- All pre-existing `sessions` automatically receive `sport = 'badminton'`, `is_mexicano = 0`, `scoring_mode = 'badminton_rally'`, `scoring_config_json = '{}'`.
+- All pre-existing `matches` have `score_detail_json = NULL`.
+- **Compact `matches.team_a_score` / `matches.team_b_score` Invariant (Always Populated):**
+  - `badminton_rally` & `padel_social`: stores match points (`0..99`).
+  - `padel_tournament` (`one_set` or `short_set`): stores **games won in Set 1** (`0..7`, e.g., `6`–`4`, `7`–`6`, `5`–`4`).
+  - `padel_tournament` (`best_of_3`): stores **sets won** (`0..2`, e.g., `2`–`0`, `2`–`1`), while full per-set scores (`6-4, 3-6, 10-7`) and live game/point state live in `score_detail_json`.
+  - In every scoring mode, once `match.status === 'completed'`, `team_a_score > team_b_score` always means Team A won, `team_b_score > team_a_score` always means Team B won, and `team_a_score === team_b_score` (allowed only in `padel_social` when `allowDraws` is true, or `americano`/`mexicano` point ties) means a Draw.
+
+### 14.3 Multi-Sport Data Flow & Entity Diagram
+
+```mermaid
+erDiagram
+    clubs ||--o{ sessions : hosts
+    sessions ||--o{ rounds : has
+    rounds ||--o{ matches : contains
+
+    clubs {
+        text id PK
+        text name
+        text default_currency
+        text default_sport "badminton | padel"
+    }
+
+    sessions {
+        text id PK
+        text club_id FK
+        text sport "badminton | padel"
+        text schedule_mode "round_by_round | full_schedule | americano"
+        integer is_mexicano "0 | 1 (projects scheduleMode='mexicano')"
+        text scoring_mode "badminton_rally | padel_social | padel_tournament"
+        text scoring_config_json "JSON config (<= 512 bytes)"
+        integer target_score
+        integer per_court_queue
+    }
+
+    matches {
+        text id PK
+        text round_id FK
+        integer team_a_score "points | set1 games | sets won"
+        integer team_b_score "points | set1 games | sets won"
+        text score_detail_json "NULL or TournamentScoreDetail JSON (<= 8192 bytes)"
+        text status "pending | completed"
+    }
+```
+
+```mermaid
+flowchart LR
+    Club["Club (defaultSport)"] --> Setup["New Session Setup<br/>(pre-selects sport, override allowed)"]
+    Setup --> Reg["src/shared/sports.ts<br/>SportConfig Registry"]
+    Reg --> MM["Matchmaking Engine<br/>(Round / Queue / Full / Americano / Mexicano)"]
+    Reg --> Score["Scoring Engine<br/>(Rally / Social Padel / padel-tourney.ts)"]
+    Score --> DB["SQLite / D1<br/>(matches.team_*_score + score_detail_json)"]
+    DB --> Stats["StatsRepository<br/>(Session & Sport-Filtered All-Time Leaderboard)"]
+    DB --> Recap["ShareRecapSheet 9:16<br/>(Sport-aware labels & badges)"]
+```
+
+### 14.4 Centralized `src/shared/sports.ts` & TypeScript DTO Contracts
+
+#### Core Types (`src/shared/types.ts`)
+```ts
+export type Sport = 'badminton' | 'padel';
+export type ScheduleMode = 'round_by_round' | 'full_schedule' | 'americano' | 'mexicano';
+export type ScoringMode = 'badminton_rally' | 'padel_social' | 'padel_tournament';
+export type PadelDeuceRule = 'golden_point' | 'advantage';
+export type PadelMatchFormat = 'one_set' | 'short_set' | 'best_of_3';
+
+export interface BadmintonRallyConfig {
+  // Uses session.targetScore (default 21; presets 15, 21, 30)
+}
+
+export interface PadelSocialConfig {
+  allowDraws: boolean;      // default true (clean draws on even totals like 12-12, 16-16)
+  autoComplement: boolean;  // default true when americano/mexicano (UI auto-fills B = target - A)
+}
+
+export interface PadelTournamentConfig {
+  matchFormat: PadelMatchFormat; // default 'one_set' ('one_set' | 'short_set' | 'best_of_3')
+  deuceRule: PadelDeuceRule;     // default 'golden_point' ('golden_point' | 'advantage')
+  superTiebreakSet3: boolean;    // default true (10-pt super tiebreak for Set 3 in best_of_3)
+}
+
+export type ScoringConfig =
+  | BadmintonRallyConfig
+  | PadelSocialConfig
+  | PadelTournamentConfig;
+
+export interface TournamentSetScore {
+  setNumber: 1 | 2 | 3;
+  gamesA: number;             // 0..7 (for super tiebreak set 3: 1 or 0 for set/game tally)
+  gamesB: number;             // 0..7
+  tiebreakA: number | null;   // non-null when decided by 7-pt tiebreak or 10-pt super tiebreak
+  tiebreakB: number | null;
+  isSuperTiebreak: boolean;   // true only for Set 3 10-pt super tiebreak
+  isComplete: boolean;
+  winner: 'A' | 'B' | null;
+}
+
+export type PadelPointDisplay = '0' | '15' | '30' | '40' | 'AD';
+
+export interface TournamentGameState {
+  isTiebreak: boolean;        // true during 7-pt tiebreak or 10-pt super tiebreak
+  isSuperTiebreak: boolean;
+  pointsA: number;            // raw point counter (0,1,2,3+ in regular game; 0..N in tiebreak)
+  pointsB: number;
+  displayA: string;           // '0'|'15'|'30'|'40'|'AD' in regular game, or stringified int in TB
+  displayB: string;
+}
+
+export interface TournamentScoreDetail {
+  version: 1;
+  entryMode: 'live' | 'quick';
+  sets: TournamentSetScore[];             // length 1..3
+  currentGame: TournamentGameState | null; // null when isComplete === true or entryMode === 'quick'
+  isComplete: boolean;
+  winner: 'A' | 'B' | null;
+  pointHistory?: Array<'A' | 'B'>;        // present in 'live' mode for undo; max 300 entries
+}
+
+export interface QuickSetInput {
+  gamesA: number;
+  gamesB: number;
+  tiebreakA?: number | null;
+  tiebreakB?: number | null;
+  isSuperTiebreak?: boolean;
+}
+```
+
+#### Registry (`src/shared/sports.ts`)
+Single source of truth imported by Frontend, Backend routes, Validation, and Recap:
+
+| Field | `badminton` | `padel` |
+| :--- | :--- | :--- |
+| `defaultFormat` | `'doubles'` | `'doubles'` |
+| `defaultScheduleMode` | `'round_by_round'` | `'americano'` |
+| `allowedScheduleModes` | `['round_by_round', 'full_schedule', 'americano', 'mexicano']` | `['round_by_round', 'full_schedule', 'americano', 'mexicano']` |
+| `defaultScoringMode` | `'badminton_rally'` | `'padel_social'` |
+| `allowedScoringModes` | `['badminton_rally']` | `['padel_social', 'padel_tournament']` |
+| `defaultTargetScore` | `21` | `24` (Social Padel; ignored by `padel_tournament`, stored as `6` or `4` for display reference) |
+| `targetScorePresets` | `[15, 21, 30]` | `[16, 21, 24, 32]` (Social Padel) |
+| `consumableUnitKey` | `'expense.shuttle_unit'` | `'expense.padel_ball_unit'` |
+| `consumablePackKey` | `'expense.shuttle_tube'` | `'expense.padel_ball_can'` |
+
+#### Updated DTO Additions (`src/shared/types.ts`)
+- `ClubDto`: add `defaultSport: Sport;` (`CreateClubInput` / `UpdateClubInput`: optional `defaultSport?: Sport`).
+- `SessionDto`: add `sport: Sport; scoringMode: ScoringMode; scoringConfig: ScoringConfig;`.
+- `MatchDto`: add `scoreDetail: TournamentScoreDetail | null;`.
+- `SessionLeaderboardEntry`: add `draws: number;` and optional Tournament Padel columns `setsWon?: number; setsLost?: number; setDiff?: number; gamesWon?: number; gamesLost?: number; gameDiff?: number;`.
+- `AllTimeLeaderboardEntry`: add `draws: number;` and optional `setsWon?: number; setsLost?: number; setDiff?: number; gamesWon?: number; gamesLost?: number; gameDiff?: number;`.
+
+#### Security & Validation Bounds (`src/shared/validation.ts`, audited in `ZAY-69`)
+- **Sport / Scoring Cross-Field Invariants:**
+  - `sport === 'badminton'` ⇒ `scoringMode` MUST be `'badminton_rally'`.
+  - `sport === 'padel'` ⇒ `scoringMode` MUST be `'padel_social'` or `'padel_tournament'`.
+  - `scheduleMode === 'mexicano'` ⇒ `format` MUST be `'doubles'`, `perCourtQueue` MUST be `false` (reject `singles` or `perCourtQueue: true` with `400 VALIDATION_ERROR`).
+- **Strict JSON Payload Caps & Prototype-Pollution Defense:**
+  - `scoring_config_json` serialized size `<= 512` bytes; parsed via explicit key allowlist only (never `Object.assign` raw user objects; reject `__proto__`, `constructor`, `prototype`).
+  - `score_detail_json` serialized size `<= 8192` bytes; `sets.length` in `1..3`; `pointHistory.length <= 300`; every `pointHistory[i]` strictly `'A' | 'B'`.
+  - Tiebreak point bounds: integers `0..99`.
+  - Query parameters `sport` strictly `'badminton' | 'padel' | 'all'`; any other value returns `400 VALIDATION_ERROR`.
+
+### 14.5 Tournament Padel Scoring State Machine (`src/shared/scoring/padel-tourney.ts`)
+
+Pure, deterministic TypeScript module with zero I/O so Frontend live-court UI and Backend validation compute identical outcomes.
+
+#### State Transition Diagram
+
+```mermaid
+stateDiagram-v2
+    [*] --> RegularGame: Start Set (0-0)
+
+    state RegularGame {
+        [*] --> Points: 0 -> 15 -> 30 -> 40
+        Points --> Deuce: Both reach 40 (3-3)
+        Deuce --> GameWon: golden_point (next point wins)
+        Deuce --> Advantage: advantage rule (AD-40 / 40-AD)
+        Advantage --> Deuce: Trailing team scores
+        Advantage --> GameWon: Leading team scores
+        Points --> GameWon: 40-0 / 40-15 / 40-30 + point
+    }
+
+    GameWon --> SetCheck: Increment set gamesA or gamesB
+    SetCheck --> RegularGame: Set not decided & not tied at tiebreak threshold
+    SetCheck --> Tiebreak7: 6-6 (one_set/best_of_3) or 4-4 (short_set)
+
+    state Tiebreak7 {
+        [*] --> TBPoints: First to >= 7, win by 2
+        TBPoints --> SetWon: Winner takes set (7-6 or 5-4)
+    }
+
+    SetCheck --> SetWon: >= targetGames (6 or 4) AND lead >= 2
+    SetWon --> MatchComplete: Reached setsToWin (1 or 2)
+    SetWon --> SuperTiebreak10: best_of_3 tied 1-1 AND superTiebreakSet3=true
+    SetWon --> RegularGame: best_of_3 next regular set
+
+    state SuperTiebreak10 {
+        [*] --> STBPoints: First to >= 10, win by 2
+        STBPoints --> MatchComplete: Set 3 recorded (1-0 game, exact TB pts)
+    }
+
+    MatchComplete --> [*]
+```
+
+#### Exported Pure Functions
+1. `createInitialTournamentScore(config: PadelTournamentConfig): TournamentScoreDetail`
+   - Initializes Set 1 (`gamesA: 0, gamesB: 0, isComplete: false`) and `currentGame` (`0-0`, `isTiebreak: false`), `entryMode: 'live'`, `pointHistory: []`.
+2. `applyPoint(state: TournamentScoreDetail, config: PadelTournamentConfig, side: 'A' | 'B'): TournamentScoreDetail`
+   - No-op (throws `AppError(400, 'VALIDATION_ERROR')` on backend, disabled in UI) if `state.isComplete === true` or `(state.pointHistory?.length ?? 0) >= 300`.
+   - Advances regular game (`0 -> 15 -> 30 -> 40`, applying `golden_point` or `advantage` at `3-3`), 7-point Tiebreak (`>= 7` and `diff >= 2`), or 10-point Super Tiebreak (`>= 10` and `diff >= 2`).
+   - Appends `side` to `pointHistory`.
+   - When a set finishes: marks `set.isComplete = true`, `set.winner = 'A' | 'B'`. If sets won reaches `setsToWin` (`1` for `one_set`/`short_set`, `2` for `best_of_3`), sets `isComplete = true`, `winner`, `currentGame = null`.
+   - For Set 3 Super Tiebreak (`superTiebreakSet3 === true`): stores `gamesA: winner === 'A' ? 1 : 0`, `gamesB: winner === 'B' ? 1 : 0`, `tiebreakA`, `tiebreakB`, `isSuperTiebreak: true` (official FIP/ATP convention: Super Tiebreak counts as **1 set** and **1 game** for Game Diff, while displaying exact tiebreak score e.g. `10-7`).
+3. `undoPoint(state: TournamentScoreDetail, config: PadelTournamentConfig): TournamentScoreDetail`
+   - Replays `pointHistory.slice(0, -1)` from `createInitialTournamentScore(config)`. Replaying guarantees 100% deterministic rollback across game, tiebreak, and set boundaries without inverse-state edge bugs.
+4. `parseQuickSetScores(sets: QuickSetInput[], config: PadelTournamentConfig): TournamentScoreDetail`
+   - Validates quick-entry final set scores against `config`:
+     - `one_set`: exactly 1 set; valid regular scores `6-0..6-4`, `7-5`, or tiebreak `7-6` (with valid optional `tiebreakA`/`tiebreakB` if provided, winning side `>= 7` & `diff >= 2`).
+     - `short_set`: exactly 1 set; valid regular scores `4-0..4-2`, `5-3`, or tiebreak `5-4` (optional 7-pt tiebreak scores).
+     - `best_of_3`: 2 sets (`2-0`) or 3 sets (`2-1`). Sets 1–2 follow `one_set` rules; Set 3 (required iff 1-1 after Set 2, forbidden if 2-0) follows either Super Tiebreak (`tiebreakA`/`tiebreakB` with winner `>= 10` & `diff >= 2`, normalized to `gamesA/B = 1/0` or `0/1`) when `superTiebreakSet3 === true`, or standard `one_set` rules when `false`.
+   - Returns `TournamentScoreDetail` with `entryMode: 'quick'`, `currentGame: null`, `isComplete: true`, `winner`.
+5. `validateTournamentScoreDetail(raw: unknown, config: PadelTournamentConfig): TournamentScoreDetail`
+   - Backend trust boundary: if `entryMode === 'live'`, **replays `pointHistory` server-side** via `applyPoint` and verifies the resulting state matches (or replaces derived fields with) the canonical state, preventing forged/impossible live scores. If `entryMode === 'quick'`, validates every set through `parseQuickSetScores`.
+6. `computeMatchOutcome(detail: TournamentScoreDetail, config: PadelTournamentConfig)`
+   - Returns `{ isComplete, winner, summaryScoreA, summaryScoreB, setsA, setsB, gamesA, gamesB }`:
+     - `one_set` / `short_set`: `summaryScoreA = sets[0].gamesA`, `summaryScoreB = sets[0].gamesB`.
+     - `best_of_3`: `summaryScoreA = setsA` (`0..2`), `summaryScoreB = setsB` (`0..2`).
+
+### 14.6 Mexicano Matchmaking Specification (`src/shared/matchmaking/engine.ts`)
+
+Mexicano (`scheduleMode === 'mexicano'`) is a **dynamic, standings-driven Doubles (`2v2`)** mode available for both Padel and Badminton (first-class for Padel):
+
+- **Generation Semantics:** Always generates **1 round at a time** via `POST /api/sessions/:id/rounds/next` (never pre-generated like `full_schedule`), because Round `N` pairings depend on live standings after Rounds `1..N-1`.
+- **Round 1 (`priorRounds.length === 0`):** Delegates to existing balanced/random draw (`generateNextRound`) honoring `skillBalancing`, `genderRule`, `fairBenchRotation`, and deterministic PRNG (`hashSeed(sessionId, 1, reshuffleNonce)`).
+- **Round 2+ Algorithm (`generateMexicanoRound`):**
+  1. **Active Pool & Court Count:** Filter `players` to `status === 'active'` (excludes `resting` and `left`). Compute `activeCourts = Math.min(config.courtCount, Math.floor(active.length / 4))`; if `activeCourts === 0`, throw `400 INSUFFICIENT_PLAYERS`. `courtSlots = activeCourts * 4`.
+  2. **Step 1 — Fair Bench Rotation First (when `active.length > courtSlots`):**
+     - Reuse existing `buildHistory` metrics so benched players and late joiners (`consecutiveSitOuts = 1`) are protected from sitting out twice in a row.
+     - Rank active players for court eligibility by:
+       1. `consecutiveSitOuts` DESC (if `fairBenchRotation` is enabled)
+       2. `effectiveGames = actualGamesPlayed + joinPlayOffset` ASC
+       3. Deterministic seeded PRNG tiebreaker (`hashSeed(sessionId, roundNumber, reshuffleNonce)`)
+     - Take the first `courtSlots` players as `courtPool`; remaining active players go to `bench`.
+  3. **Step 2 — Sort `courtPool` by Live Session Standings:**
+     - Build live standings map from all `completed` matches in `priorRounds` (players with 0 completed matches start at `0` for all stats):
+       - **Points-based (`padel_social` / `badminton_rally`):** `pointsFor (americanoPoints)` DESC → `pointDiff` DESC → `wins` DESC → `draws` DESC → `skillLevel` DESC → seeded tiebreaker (when `reshuffleNonce > 0`) → `id` ASC.
+       - **Tournament Padel (`padel_tournament`):** `wins` DESC → `setDiff` DESC → `gameDiff` DESC → `gamesWon` DESC → `skillLevel` DESC → seeded tiebreaker (when `reshuffleNonce > 0`) → `id` ASC.
+  4. **Step 3 — Slice into Courts & Pair (`#1+#4 vs #2+#3`):**
+     - Partition sorted `courtPool` into groups of 4: Court 1 = `[p0, p1, p2, p3]`, Court 2 = `[p4, p5, p6, p7]`, etc.
+     - **Default Pairing:** `teamA = [p0, p3]`, `teamB = [p1, p2]` (`#1 + #4 vs #2 + #3`). This is the canonical balanced Mexicano pairing (rank sums `1+4 = 5` vs `2+3 = 5`), keeping every court competitive without snowballing `#1+#2`.
+     - **Consecutive-Partner Anti-Repeat Swap (`avoidRepeats === true`):** If `lastRoundPartners` contains `pairKey(p0, p3)` OR `pairKey(p1, p2)`, check alternate balanced pairing `#1 + #3 vs #2 + #4` (`teamA = [p0, p2]`, `teamB = [p1, p3]`). If the alternate has fewer consecutive partner repeats (ideally 0), select it.
+     - **Pre-Start Reshuffle (`reshuffleNonce > 0`):** Re-rolls equal-standing tiebreaks in Step 1/Step 2 and flips odd `reshuffleNonce` courts between `#1+#4 vs #2+#3` and `#1+#3 vs #2+#4` so Host reshuffles always produce a meaningful variation while preserving skill-tier courts.
+- **Edge Cases:**
+  - **Unscored matches before generating next round:** Allowed (consistent with Round-by-Round); unscored matches simply contribute `0` to live standings until scored.
+  - **Dropouts (`left`) / Resting (`resting`):** Excluded before Step 1; historical points stay on the leaderboard.
+  - **Late joiners:** Guaranteed a court slot on arrival round via `consecutiveSitOuts = 1`, seeded into the sorted court pool at `0` points (sorted by `skillLevel DESC` among `0`-point players).
+
+### 14.7 Standings, Draws & Tiebreaker Rules (`StatsRepository`)
+
+| Session Type | Primary Sort | Tiebreaker 2 | Tiebreaker 3 | Tiebreaker 4 | Final Deterministic |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `americano` / `mexicano` (Points: `padel_social`, `badminton_rally`) | `americanoPoints` (`pointsFor`) DESC | `pointDiff` DESC | `wins` DESC | `draws` DESC | `displayName` ASC |
+| `padel_social` (`round_by_round` / `full_schedule` / `per_court_queue`) | `wins` DESC | `draws` DESC | `pointDiff` DESC | `pointsFor` DESC | `displayName` ASC |
+| `padel_tournament` (any `scheduleMode`) | `wins` DESC | `setDiff` DESC | `gameDiff` DESC | `gamesWon` DESC | `displayName` ASC |
+| `badminton_rally` (`round_by_round` / `full_schedule` / `per_court_queue`) | `wins` DESC | `pointDiff` DESC | `pointsFor` DESC | — | `displayName` ASC |
+
+- **Draws (`team_a_score === team_b_score`):** Counted in `draws` (`CASE WHEN m.team_a_score = m.team_b_score THEN 1 ELSE 0 END`), never increment `wins` or `losses`. `winPct` remains `Math.round((wins / games) * 100)` (or `0` when `games === 0`).
+- **All-Time Leaderboard (`GET /api/stats/leaderboard`):** When `sport === 'padel'`, aggregates `draws`, `setsWon`, `setsLost`, `setDiff`, `gamesWon`, `gamesLost`, `gameDiff` across completed Padel matches (parsing `score_detail_json` for `padel_tournament` matches; `0` set/game deltas for `padel_social`).
+
+### 14.8 Updated HTTP API Contracts
+
+All endpoints preserve existing `hostGuard` boundaries and public read-only guarantees:
+
+| Method | Path | Access | Changes for Multi-Sport |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/clubs` | **Host** | Accepts optional `defaultSport?: 'badminton' \| 'padel'` (default `'badminton'`). Returns `ClubDto` with `defaultSport`. |
+| `PATCH` | `/api/clubs/:clubId` | **Host** | Accepts optional `defaultSport?: 'badminton' \| 'padel'`. |
+| `POST` | `/api/sessions` | **Host** | Accepts optional `sport` (defaults to `club.defaultSport` if `clubId` set, else `'badminton'`), `scoringMode` (defaults from `SportConfig`), `scoringConfig` (merged with sport defaults), and `scheduleMode: 'mexicano'`. Validates cross-field invariants (`400 VALIDATION_ERROR`). |
+| `PATCH` | `/api/matches/:matchId/score` | **Host** | Polymorphic by `session.scoringMode`:<br/>• `badminton_rally`: `{ teamAScore, teamBScore, allowAmericanoOverride? }` (existing behavior; ties allowed if `mexicano`).<br/>• `padel_social`: `{ teamAScore, teamBScore, allowAmericanoOverride? }` — enforces sum `=== targetScore` in `americano`/`mexicano` (unless override), **allows draws** when `scoringConfig.allowDraws === true`.<br/>• `padel_tournament`: accepts `{ scoreDetail: TournamentScoreDetail }` (live point-by-point, supports in-progress saves where `isComplete === false` keeping `match.status = 'pending'`) **OR** `{ quickSets: QuickSetInput[] }` (final set entry, sets `match.status = 'completed'`). Server validates & derives canonical `teamAScore`, `teamBScore`, `scoreDetail`, `roundStatus`, and `leaderboard`. |
+| `GET` | `/api/sessions` | **Public** | Adds optional query param `sport=badminton\|padel\|all` (default `'all'`). Filters `sessions.sport = ?` when not `'all'`. |
+| `GET` | `/api/stats/leaderboard` | **Public** | Adds optional query param `sport=badminton\|padel\|all` (default `'all'`). Returns `{ sport, format, clubId, leaderboard }`. |
+
+#### Example Payloads
+
+**1. Create Tournament Padel Session (`POST /api/sessions`):**
+```json
+{
+  "clubId": "club_padel_01",
+  "title": "Friday Night Padel Tourney",
+  "sport": "padel",
+  "format": "doubles",
+  "scheduleMode": "mexicano",
+  "scoringMode": "padel_tournament",
+  "scoringConfig": {
+    "matchFormat": "one_set",
+    "deuceRule": "golden_point",
+    "superTiebreakSet3": true
+  },
+  "courtCount": 2,
+  "players": [
+    { "playerId": "p1" }, { "playerId": "p2" },
+    { "playerId": "p3" }, { "playerId": "p4" },
+    { "playerId": "p5" }, { "playerId": "p6" },
+    { "playerId": "p7" }, { "playerId": "p8" }
+  ]
+}
+```
+
+**2. Quick Set Entry (`PATCH /api/matches/:matchId/score` on `padel_tournament`):**
+```json
+{
+  "quickSets": [
+    { "gamesA": 6, "gamesB": 4 },
+    { "gamesA": 3, "gamesB": 6 },
+    { "gamesA": 1, "gamesB": 0, "tiebreakA": 10, "tiebreakB": 7, "isSuperTiebreak": true }
+  ]
+}
+```
+
+**3. Live Point-by-Point Update (`PATCH /api/matches/:matchId/score` on `padel_tournament`):**
+```json
+{
+  "scoreDetail": {
+    "version": 1,
+    "entryMode": "live",
+    "sets": [
+      {
+        "setNumber": 1,
+        "gamesA": 3,
+        "gamesB": 2,
+        "tiebreakA": null,
+        "tiebreakB": null,
+        "isSuperTiebreak": false,
+        "isComplete": false,
+        "winner": null
+      }
+    ],
+    "currentGame": {
+      "isTiebreak": false,
+      "isSuperTiebreak": false,
+      "pointsA": 3,
+      "pointsB": 2,
+      "displayA": "40",
+      "displayB": "30"
+    },
+    "isComplete": false,
+    "winner": null,
+    "pointHistory": ["A", "B", "A", "B", "A"]
+  }
+}
+```
+
+### 14.9 Backup v1 Export & Import Backward Compatibility
+- **Auth & Privacy:** `GET /api/backup/export` and `POST /api/backup/import` stay strictly gated by `deps.hostGuard` + `Cache-Control: no-store`.
+- **Envelope (`schemaVersion: 1`):**
+  - Export sets `app: 'courtmatch'`.
+  - Import (`validateBackupEnvelope`) accepts **both** `app: 'badminton-random-match'` and `app: 'courtmatch'` so every historical backup file imports cleanly.
+- **Optional Fields with Safe Defaults on Import:**
+  - `BackupClubRow`: `default_sport?: Sport` → defaults to `'badminton'`.
+  - `BackupSessionRow`:
+    - `sport?: Sport` → defaults to `'badminton'`.
+    - `is_mexicano?: 0 | 1` → defaults to `0` (also if an imported row has `schedule_mode: 'mexicano'`, normalize to `schedule_mode = 'americano'` + `is_mexicano = 1`).
+    - `scoring_mode?: ScoringMode` → defaults to `'badminton_rally'`.
+    - `scoring_config_json?: string` → defaults to `'{}'`; validated via `validateScoringConfig`.
+  - `BackupMatchRow`:
+    - `score_detail_json?: string | null` → defaults to `null`; if non-null, validated against the parent session's `scoring_mode` / `scoring_config_json` before mutating the DB (`400 BACKUP_INVALID` on malformed JSON or oversized payload).
+
+### 14.10 Share Activity Recap (`src/shared/recap/`) Multi-Sport Adaptation
+- Zero backend changes required; `computePlayerSessionRecap(snapshot, sessionPlayerId)` reads `snapshot.session.sport`, `scoringMode`, and `match.scoreDetail`:
+  - Renders sport-aware header pill (`Badminton` vs `Padel`) and **CourtMatch** brand watermark.
+  - Displays `draws` cleanly when `draws > 0` (e.g., `3W–1D–1L`).
+  - For `padel_tournament`, `clutchestWin` recognizes tiebreak sets (`7-6` / `5-4`) or 2-game set margins (`7-5`, `6-4`), and match form chips display compact set scores (`6-4` or `2-1`).
+  - Export filename slug updates to `courtmatch-recap-<player-slug>-<style>-<background>.png`.
+
+
 
 

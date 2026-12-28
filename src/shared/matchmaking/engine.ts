@@ -1,3 +1,5 @@
+import { computeMatchOutcome } from '../scoring/padel-tourney.js';
+import { getDefaultScoringConfig, validateScoringConfig } from '../sports.js';
 import {
   AppError,
   type GeneratedMatch,
@@ -6,6 +8,7 @@ import {
   type HistoricalRound,
   type MatchmakingConfig,
   type MatchmakingPlayer,
+  type PadelTournamentConfig,
   type RoundStatus,
 } from '../types.js';
 import { hashSeed, mulberry32, shuffleInPlace } from './prng.js';
@@ -183,7 +186,7 @@ export function generateNextRound(params: GenerateRoundParams): GeneratedRound {
 
   const playingCount = usableCourts * slotsPerCourt;
   const effectiveConfig: MatchmakingConfig =
-    config.scheduleMode === 'americano'
+    config.scheduleMode === 'americano' || config.scheduleMode === 'mexicano'
       ? { ...config, avoidRepeats: true, fairBenchRotation: true }
       : config;
 
@@ -576,7 +579,7 @@ export function generateCourtMatch(params: GenerateCourtMatchParams): GeneratedR
   }
 
   const effectiveConfig: MatchmakingConfig =
-    config.scheduleMode === 'americano'
+    config.scheduleMode === 'americano' || config.scheduleMode === 'mexicano'
       ? { ...config, avoidRepeats: true, fairBenchRotation: true }
       : config;
 
@@ -684,6 +687,297 @@ export function generateCourtMatch(params: GenerateCourtMatchParams): GeneratedR
     roundNumber: nextRoundNumber,
     reshuffleNonce,
     matches: [match],
+    bench: benchPlayers.map((p) => p.id),
+    warnings,
+  };
+}
+
+interface MexicanoStanding {
+  pointsFor: number;
+  pointsAgainst: number;
+  wins: number;
+  draws: number;
+  setsWon: number;
+  setsLost: number;
+  gamesWon: number;
+  gamesLost: number;
+}
+
+function resolveTourneyConfig(config: MatchmakingConfig): PadelTournamentConfig {
+  try {
+    return validateScoringConfig('padel_tournament', config.scoringConfig);
+  } catch {
+    return getDefaultScoringConfig('padel_tournament');
+  }
+}
+
+/**
+ * Standings-driven Mexicano Doubles (2v2) round generator (ARCHITECTURE.md Section 14.6).
+ * Round 1 (priorRounds.length === 0) delegates to generateNextRound for balanced/random initial draw.
+ * Round 2+ applies fair bench rotation first, sorts courtPool by live session standings,
+ * slices into groups of 4 per court, and pairs #1+#4 vs #2+#3 (with anti-repeat swap & odd-nonce flip).
+ */
+export function generateMexicanoRound(params: GenerateRoundParams): GeneratedRound {
+  const { sessionId, roundNumber, reshuffleNonce, players, config, priorRounds } = params;
+
+  if (priorRounds.length === 0) {
+    return generateNextRound(params);
+  }
+
+  const active = players
+    .filter((p) => p.status === 'active')
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  const activeCourts = Math.min(config.courtCount, Math.floor(active.length / 4));
+  if (activeCourts === 0) {
+    throw new AppError(
+      400,
+      'INSUFFICIENT_PLAYERS',
+      'At least 4 active players are required for Mexicano Doubles.',
+      { required: 4, active: active.length },
+    );
+  }
+
+  const courtSlots = activeCourts * 4;
+  const seed = hashSeed(`${sessionId}:${roundNumber}:${reshuffleNonce}`);
+  const rand = mulberry32(seed);
+  const history = buildHistory(active, priorRounds, roundNumber);
+
+  // Step 1: Fair bench rotation first
+  let courtPool: MatchmakingPlayer[];
+  let benchPlayers: MatchmakingPlayer[];
+
+  if (config.fairBenchRotation) {
+    const benchTieBreakers = new Map<string, number>();
+    for (const p of active) {
+      benchTieBreakers.set(p.id, rand());
+    }
+
+    const ranked = [...active].sort((a, b) => {
+      const sitA = history.consecutiveSitOuts.get(a.id) ?? 0;
+      const sitB = history.consecutiveSitOuts.get(b.id) ?? 0;
+      if (sitA !== sitB) return sitB - sitA; // DESC
+
+      const effA = (history.actualGamesPlayed.get(a.id) ?? 0) + a.joinPlayOffset;
+      const effB = (history.actualGamesPlayed.get(b.id) ?? 0) + b.joinPlayOffset;
+      if (effA !== effB) return effA - effB; // ASC
+
+      return (benchTieBreakers.get(a.id) ?? 0) - (benchTieBreakers.get(b.id) ?? 0);
+    });
+
+    courtPool = ranked.slice(0, courtSlots);
+    benchPlayers = ranked.slice(courtSlots);
+  } else {
+    const shuffled = shuffleInPlace([...active], rand);
+    courtPool = shuffled.slice(0, courtSlots);
+    benchPlayers = shuffled.slice(courtSlots);
+  }
+
+  // Step 2: Build live standings from completed matches in priorRounds
+  const standings = new Map<string, MexicanoStanding>();
+  for (const p of active) {
+    standings.set(p.id, {
+      pointsFor: 0,
+      pointsAgainst: 0,
+      wins: 0,
+      draws: 0,
+      setsWon: 0,
+      setsLost: 0,
+      gamesWon: 0,
+      gamesLost: 0,
+    });
+  }
+
+  const isTournament = config.scoringMode === 'padel_tournament';
+  const tourneyCfg = isTournament ? resolveTourneyConfig(config) : null;
+
+  for (const round of priorRounds) {
+    for (const match of round.matches) {
+      const hasNumericScores =
+        typeof match.teamAScore === 'number' && typeof match.teamBScore === 'number';
+      const isCompleted =
+        match.status === 'completed' || (match.status === undefined && hasNumericScores);
+      if (!isCompleted) continue;
+
+      if (isTournament && tourneyCfg) {
+        let aWin = 0;
+        let bWin = 0;
+        let setsA = 0;
+        let setsB = 0;
+        let gamesA = 0;
+        let gamesB = 0;
+
+        if (match.scoreDetail) {
+          const outcome = computeMatchOutcome(match.scoreDetail, tourneyCfg);
+          if (!outcome.isComplete && match.status !== 'completed') continue;
+          aWin = outcome.winner === 'A' ? 1 : 0;
+          bWin = outcome.winner === 'B' ? 1 : 0;
+          setsA = outcome.setsA;
+          setsB = outcome.setsB;
+          gamesA = outcome.gamesA;
+          gamesB = outcome.gamesB;
+        } else if (hasNumericScores) {
+          const sA = match.teamAScore as number;
+          const sB = match.teamBScore as number;
+          aWin = sA > sB ? 1 : 0;
+          bWin = sB > sA ? 1 : 0;
+          if (tourneyCfg.matchFormat === 'best_of_3') {
+            setsA = sA;
+            setsB = sB;
+            gamesA = sA;
+            gamesB = sB;
+          } else {
+            setsA = aWin;
+            setsB = bWin;
+            gamesA = sA;
+            gamesB = sB;
+          }
+        } else {
+          continue;
+        }
+
+        for (const id of match.teamA) {
+          const st = standings.get(id);
+          if (!st) continue;
+          st.wins += aWin;
+          st.setsWon += setsA;
+          st.setsLost += setsB;
+          st.gamesWon += gamesA;
+          st.gamesLost += gamesB;
+        }
+        for (const id of match.teamB) {
+          const st = standings.get(id);
+          if (!st) continue;
+          st.wins += bWin;
+          st.setsWon += setsB;
+          st.setsLost += setsA;
+          st.gamesWon += gamesB;
+          st.gamesLost += gamesA;
+        }
+      } else {
+        if (!hasNumericScores) continue;
+        const sA = match.teamAScore as number;
+        const sB = match.teamBScore as number;
+        const aWin = sA > sB ? 1 : 0;
+        const bWin = sB > sA ? 1 : 0;
+        const isDraw = sA === sB ? 1 : 0;
+
+        for (const id of match.teamA) {
+          const st = standings.get(id);
+          if (!st) continue;
+          st.pointsFor += sA;
+          st.pointsAgainst += sB;
+          st.wins += aWin;
+          st.draws += isDraw;
+        }
+        for (const id of match.teamB) {
+          const st = standings.get(id);
+          if (!st) continue;
+          st.pointsFor += sB;
+          st.pointsAgainst += sA;
+          st.wins += bWin;
+          st.draws += isDraw;
+        }
+      }
+    }
+  }
+
+  const standingsTieBreakers = new Map<string, number>();
+  for (const p of courtPool) {
+    standingsTieBreakers.set(p.id, rand());
+  }
+
+  courtPool.sort((a, b) => {
+    const stA = standings.get(a.id)!;
+    const stB = standings.get(b.id)!;
+
+    if (isTournament) {
+      if (stB.wins !== stA.wins) return stB.wins - stA.wins;
+      const setDiffA = stA.setsWon - stA.setsLost;
+      const setDiffB = stB.setsWon - stB.setsLost;
+      if (setDiffB !== setDiffA) return setDiffB - setDiffA;
+      const gameDiffA = stA.gamesWon - stA.gamesLost;
+      const gameDiffB = stB.gamesWon - stB.gamesLost;
+      if (gameDiffB !== gameDiffA) return gameDiffB - gameDiffA;
+      if (stB.gamesWon !== stA.gamesWon) return stB.gamesWon - stA.gamesWon;
+    } else {
+      if (stB.pointsFor !== stA.pointsFor) return stB.pointsFor - stA.pointsFor;
+      const diffA = stA.pointsFor - stA.pointsAgainst;
+      const diffB = stB.pointsFor - stB.pointsAgainst;
+      if (diffB !== diffA) return diffB - diffA;
+      if (stB.wins !== stA.wins) return stB.wins - stA.wins;
+      if (stB.draws !== stA.draws) return stB.draws - stA.draws;
+    }
+
+    if (b.skillLevel !== a.skillLevel) return b.skillLevel - a.skillLevel;
+
+    if (reshuffleNonce > 0) {
+      return (standingsTieBreakers.get(a.id) ?? 0) - (standingsTieBreakers.get(b.id) ?? 0);
+    }
+    return a.id.localeCompare(b.id);
+  });
+
+  // Step 3: Slice into groups of 4 per court and pair #1+#4 vs #2+#3 (odd nonce flips starting choice)
+  const countConsecutiveRepeats = (teamA: [string, string], teamB: [string, string]): number => {
+    let repeats = 0;
+    if (history.lastRoundPartners.has(pairKey(teamA[0], teamA[1]))) repeats += 1;
+    if (history.lastRoundPartners.has(pairKey(teamB[0], teamB[1]))) repeats += 1;
+    return repeats;
+  };
+
+  const matches: GeneratedMatch[] = [];
+  for (let c = 0; c < activeCourts; c += 1) {
+    const base = c * 4;
+    const p0 = courtPool[base];
+    const p1 = courtPool[base + 1];
+    const p2 = courtPool[base + 2];
+    const p3 = courtPool[base + 3];
+
+    const canonical: { teamA: [string, string]; teamB: [string, string] } = {
+      teamA: [p0.id, p3.id],
+      teamB: [p1.id, p2.id],
+    };
+    const alternate: { teamA: [string, string]; teamB: [string, string] } = {
+      teamA: [p0.id, p2.id],
+      teamB: [p1.id, p3.id],
+    };
+
+    let chosen = reshuffleNonce % 2 === 1 ? alternate : canonical;
+    const other = reshuffleNonce % 2 === 1 ? canonical : alternate;
+
+    if (config.avoidRepeats) {
+      const chosenRepeats = countConsecutiveRepeats(chosen.teamA, chosen.teamB);
+      if (chosenRepeats > 0) {
+        const otherRepeats = countConsecutiveRepeats(other.teamA, other.teamB);
+        if (otherRepeats < chosenRepeats) {
+          chosen = other;
+        }
+      }
+    }
+
+    matches.push({
+      courtNumber: c + 1,
+      teamA: [...chosen.teamA],
+      teamB: [...chosen.teamB],
+    });
+  }
+
+  const playerMap = new Map<string, MatchmakingPlayer>();
+  for (const p of players) {
+    playerMap.set(p.id, p);
+  }
+
+  const warnings = evaluateCourtGenderWarnings(
+    matches,
+    playerMap,
+    'doubles',
+    config.genderRule,
+  );
+
+  return {
+    roundNumber,
+    reshuffleNonce,
+    matches,
     bench: benchPlayers.map((p) => p.id),
     warnings,
   };

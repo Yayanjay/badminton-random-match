@@ -25,6 +25,7 @@ import type {
   SessionSnapshotDto,
   SessionStatus,
   SetSessionPaymentAccountsInput,
+  Sport,
   SwapPlayersInput,
   UpdateClubInput,
   UpdateExpenseParticipantInput,
@@ -204,12 +205,14 @@ export const api = {
   listSessions(params?: {
     status?: SessionStatus;
     clubId?: string;
+    sport?: Sport | 'all';
     limit?: number;
     offset?: number;
   }): Promise<{ sessions: SessionListItemDto[]; total: number }> {
     const sp = new URLSearchParams();
     if (params?.status) sp.set('status', params.status);
     if (params?.clubId) sp.set('clubId', params.clubId);
+    if (params?.sport) sp.set('sport', params.sport);
     if (params?.limit !== undefined) sp.set('limit', String(params.limit));
     if (params?.offset !== undefined) sp.set('offset', String(params.offset));
     const qs = sp.toString();
@@ -400,7 +403,9 @@ export const api = {
   getAllTimeLeaderboard(params?: {
     clubId?: string;
     format?: SessionFormat | 'all';
+    sport?: Sport | 'all';
   }): Promise<{
+    sport?: Sport | 'all';
     format: SessionFormat | 'all';
     clubId: string | null;
     leaderboard: AllTimeLeaderboardEntry[];
@@ -408,6 +413,7 @@ export const api = {
     const sp = new URLSearchParams();
     if (params?.clubId) sp.set('clubId', params.clubId);
     if (params?.format) sp.set('format', params.format);
+    if (params?.sport) sp.set('sport', params.sport);
     const qs = sp.toString();
     return request(`/api/stats/leaderboard${qs ? `?${qs}` : ''}`);
   },
@@ -436,7 +442,7 @@ export const api = {
     }
     const cd = res.headers.get('content-disposition') ?? '';
     const match = cd.match(/filename="([^"]+)"/);
-    const filename = match?.[1] ?? `brm-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    const filename = match?.[1] ?? `courtmatch-backup-${new Date().toISOString().slice(0, 10)}.json`;
     const blob = await res.blob();
     return { blob, filename };
   },

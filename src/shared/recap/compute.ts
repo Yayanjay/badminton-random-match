@@ -1,7 +1,9 @@
 import type {
   ScheduleMode,
+  ScoringMode,
   SessionLeaderboardEntry,
   SessionSnapshotDto,
+  TournamentScoreDetail,
 } from '../types.js';
 import type {
   PlayerSessionRecap,
@@ -14,30 +16,50 @@ import type {
   RecapVibeKey,
 } from './types.js';
 
+function isDynamicPointsSchedule(scheduleMode: ScheduleMode): boolean {
+  return scheduleMode === 'americano' || scheduleMode === 'mexicano';
+}
+
 function sameStandingKeys(
   a: SessionLeaderboardEntry,
   b: SessionLeaderboardEntry,
   scheduleMode: ScheduleMode,
+  scoringMode: ScoringMode,
 ): boolean {
-  if (scheduleMode === 'americano') {
+  if (scoringMode === 'padel_tournament') {
+    return (
+      a.wins === b.wins &&
+      (a.setDiff ?? 0) === (b.setDiff ?? 0) &&
+      (a.gameDiff ?? 0) === (b.gameDiff ?? 0) &&
+      (a.gamesWon ?? 0) === (b.gamesWon ?? 0)
+    );
+  }
+  if (isDynamicPointsSchedule(scheduleMode)) {
     return (
       a.americanoPoints === b.americanoPoints &&
       a.pointDiff === b.pointDiff &&
-      a.wins === b.wins
+      a.wins === b.wins &&
+      a.draws === b.draws
     );
   }
-  return a.wins === b.wins && a.pointDiff === b.pointDiff && a.pointsFor === b.pointsFor;
+  return (
+    a.wins === b.wins &&
+    a.draws === b.draws &&
+    a.pointDiff === b.pointDiff &&
+    a.pointsFor === b.pointsFor
+  );
 }
 
 function computeStandardCompetitionRank(
   leaderboard: SessionLeaderboardEntry[],
   sessionPlayerId: string,
   scheduleMode: ScheduleMode,
+  scoringMode: ScoringMode,
 ): number | null {
   let currentRank = 1;
   for (let i = 0; i < leaderboard.length; i++) {
     const entry = leaderboard[i]!;
-    if (i > 0 && !sameStandingKeys(leaderboard[i - 1]!, entry, scheduleMode)) {
+    if (i > 0 && !sameStandingKeys(leaderboard[i - 1]!, entry, scheduleMode, scoringMode)) {
       currentRank = i + 1;
     }
     if (entry.sessionPlayerId === sessionPlayerId) {
@@ -80,11 +102,70 @@ function selectVibeKey(params: {
   }
   if (
     params.avgPointsPerMatch >= 18 ||
-    (params.scheduleMode === 'americano' && (params.americanoPoints ?? 0) >= 50)
+    (isDynamicPointsSchedule(params.scheduleMode) && (params.americanoPoints ?? 0) >= 50)
   ) {
     return 'point_hunter';
   }
   return 'cardio_enjoyer';
+}
+
+function extractTourneyMatchStats(
+  detail: TournamentScoreDetail | null,
+  inA: boolean,
+): {
+  setsWon: number;
+  setsLost: number;
+  gamesWon: number;
+  gamesLost: number;
+  clutchTier: number | null; // 1 = tiebreak/superTB, 2 = 2-game margin (7-5 / 6-4)
+  clutchScoreLabel: string | null;
+} {
+  if (!detail || !Array.isArray(detail.sets) || detail.sets.length === 0) {
+    return {
+      setsWon: 0,
+      setsLost: 0,
+      gamesWon: 0,
+      gamesLost: 0,
+      clutchTier: null,
+      clutchScoreLabel: null,
+    };
+  }
+
+  let setsWon = 0;
+  let setsLost = 0;
+  let gamesWon = 0;
+  let gamesLost = 0;
+  let clutchTier: number | null = null;
+  let clutchScoreLabel: string | null = null;
+
+  for (const s of detail.sets) {
+    const myG = inA ? s.gamesA : s.gamesB;
+    const oppG = inA ? s.gamesB : s.gamesA;
+    gamesWon += myG;
+    gamesLost += oppG;
+    if (s.isComplete) {
+      const wonSet = (inA && s.winner === 'A') || (!inA && s.winner === 'B');
+      if (wonSet) {
+        setsWon += 1;
+        const isTiebreakWin =
+          s.isSuperTiebreak || (myG === 7 && oppG === 6) || (myG === 5 && oppG === 4);
+        const isTwoGameWin = (myG === 7 && oppG === 5) || (myG === 6 && oppG === 4);
+        if (isTiebreakWin) {
+          clutchTier = 1;
+          clutchScoreLabel = s.isSuperTiebreak
+            ? `${inA ? (s.tiebreakA ?? 10) : (s.tiebreakB ?? 10)}-${inA ? (s.tiebreakB ?? 0) : (s.tiebreakA ?? 0)}`
+            : `${myG}-${oppG}`;
+        } else if (isTwoGameWin && clutchTier === null) {
+          clutchTier = 2;
+          clutchScoreLabel = `${myG}-${oppG}`;
+        }
+      } else if (s.winner !== null) {
+        setsLost += 1;
+      }
+    }
+  }
+
+  return { setsWon, setsLost, gamesWon, gamesLost, clutchTier, clutchScoreLabel };
 }
 
 export function computePlayerSessionRecap(
@@ -94,6 +175,10 @@ export function computePlayerSessionRecap(
   const player = snapshot.players.find((p) => p.id === sessionPlayerId);
   if (!player) return null;
 
+  const sport = snapshot.session.sport ?? 'badminton';
+  const scoringMode = snapshot.session.scoringMode ?? 'badminton_rally';
+  const isTourney = scoringMode === 'padel_tournament';
+
   const playerNames = new Map<string, string>();
   for (const p of snapshot.players) {
     playerNames.set(p.id, p.displayName);
@@ -102,6 +187,15 @@ export function computePlayerSessionRecap(
   // Chronological order: roundNumber ASC, courtNumber ASC (safe across standard & perCourtQueue)
   const sortedRounds = [...snapshot.rounds].sort((a, b) => a.roundNumber - b.roundNumber);
   const matches: RecapMatchItem[] = [];
+  const matchTourneyMeta = new Map<
+    number,
+    { gameMargin: number; clutchTier: number | null; clutchScoreLabel: string | null }
+  >();
+
+  let totalSetsWon = 0;
+  let totalSetsLost = 0;
+  let totalGamesWon = 0;
+  let totalGamesLost = 0;
 
   for (const round of sortedRounds) {
     const sortedMatches = [...round.matches].sort((a, b) => a.courtNumber - b.courtNumber);
@@ -122,8 +216,24 @@ export function computePlayerSessionRecap(
           ? (myTeam.find((id) => id !== sessionPlayerId) ?? null)
           : null;
 
+      let setScoreLabel: string | undefined;
+      const matchNumber = matches.length + 1;
+      if (isTourney) {
+        setScoreLabel = `${pointsFor}-${pointsAgainst}`;
+        const tStats = extractTourneyMatchStats(m.scoreDetail, inA);
+        totalSetsWon += tStats.setsWon;
+        totalSetsLost += tStats.setsLost;
+        totalGamesWon += tStats.gamesWon;
+        totalGamesLost += tStats.gamesLost;
+        matchTourneyMeta.set(matchNumber, {
+          gameMargin: tStats.gamesWon - tStats.gamesLost,
+          clutchTier: tStats.clutchTier,
+          clutchScoreLabel: tStats.clutchScoreLabel,
+        });
+      }
+
       matches.push({
-        matchNumber: matches.length + 1,
+        matchNumber,
         roundNumber: round.roundNumber,
         courtNumber: m.courtNumber,
         outcome,
@@ -131,6 +241,7 @@ export function computePlayerSessionRecap(
         pointsAgainst,
         margin,
         partnerId,
+        ...(setScoreLabel ? { setScoreLabel } : {}),
       });
     }
   }
@@ -144,7 +255,9 @@ export function computePlayerSessionRecap(
   let runningWinStreak = 0;
 
   let biggestWin: RecapMatchHighlight | null = null;
+  let biggestWinMetric = -Infinity;
   let clutchestWin: RecapMatchHighlight | null = null;
+  let clutchestTier = Infinity;
 
   const partnerAgg = new Map<
     string,
@@ -160,24 +273,48 @@ export function computePlayerSessionRecap(
       runningWinStreak += 1;
       if (runningWinStreak > longestWinStreak) longestWinStreak = runningWinStreak;
 
+      const tMeta = isTourney ? matchTourneyMeta.get(m.matchNumber) : undefined;
+      const winMetric = isTourney ? (tMeta?.gameMargin ?? m.margin) : m.margin;
+
       if (
         !biggestWin ||
-        m.margin > biggestWin.margin ||
-        (m.margin === biggestWin.margin && m.pointsFor > biggestWin.pointsFor) ||
-        (m.margin === biggestWin.margin &&
+        winMetric > biggestWinMetric ||
+        (winMetric === biggestWinMetric && m.pointsFor > biggestWin.pointsFor) ||
+        (winMetric === biggestWinMetric &&
           m.pointsFor === biggestWin.pointsFor &&
           m.roundNumber >= biggestWin.roundNumber)
       ) {
+        biggestWinMetric = winMetric;
         biggestWin = {
           pointsFor: m.pointsFor,
           pointsAgainst: m.pointsAgainst,
-          margin: m.margin,
+          margin: winMetric,
           roundNumber: m.roundNumber,
           courtNumber: m.courtNumber,
+          ...(m.setScoreLabel ? { scoreLabel: m.setScoreLabel } : {}),
         };
       }
 
-      if (m.margin >= 1 && m.margin <= 2) {
+      if (isTourney) {
+        const tier = tMeta?.clutchTier ?? (m.margin >= 1 && m.margin <= 2 ? 2 : null);
+        if (tier !== null) {
+          if (
+            !clutchestWin ||
+            tier < clutchestTier ||
+            (tier === clutchestTier && m.roundNumber >= clutchestWin.roundNumber)
+          ) {
+            clutchestTier = tier;
+            clutchestWin = {
+              pointsFor: m.pointsFor,
+              pointsAgainst: m.pointsAgainst,
+              margin: m.margin,
+              roundNumber: m.roundNumber,
+              courtNumber: m.courtNumber,
+              scoreLabel: tMeta?.clutchScoreLabel ?? m.setScoreLabel,
+            };
+          }
+        }
+      } else if (m.margin >= 1 && m.margin <= 2) {
         if (
           !clutchestWin ||
           m.margin < clutchestWin.margin ||
@@ -252,7 +389,7 @@ export function computePlayerSessionRecap(
   const avgPointsPerMatch =
     gamesPlayed > 0 ? Math.round((pointsFor / gamesPlayed) * 10) / 10 : 0;
   const americanoPoints =
-    snapshot.session.scheduleMode === 'americano' ? pointsFor : null;
+    isDynamicPointsSchedule(snapshot.session.scheduleMode) && !isTourney ? pointsFor : null;
 
   const rankedLeaderboard = snapshot.leaderboard.filter((e) => e.gamesPlayed > 0);
   const rank =
@@ -261,6 +398,7 @@ export function computePlayerSessionRecap(
           rankedLeaderboard,
           sessionPlayerId,
           snapshot.session.scheduleMode,
+          scoringMode,
         )
       : null;
   const totalRankedPlayers = rankedLeaderboard.length;
@@ -274,7 +412,7 @@ export function computePlayerSessionRecap(
     gamesPlayed,
     wins,
     winRatePct,
-    pointDiff,
+    pointDiff: isTourney ? totalGamesWon - totalGamesLost : pointDiff,
     avgPointsPerMatch,
     longestWinStreak,
     clutchestWin,
@@ -294,6 +432,8 @@ export function computePlayerSessionRecap(
       snapshot.session.startedAt,
       snapshot.session.endedAt,
     ),
+    sport,
+    scoringMode,
     format: snapshot.session.format,
     scheduleMode: snapshot.session.scheduleMode,
     perCourtQueue: snapshot.session.perCourtQueue,
@@ -308,6 +448,16 @@ export function computePlayerSessionRecap(
     pointDiff,
     avgPointsPerMatch,
     americanoPoints,
+    ...(isTourney
+      ? {
+          setsWon: totalSetsWon,
+          setsLost: totalSetsLost,
+          setDiff: totalSetsWon - totalSetsLost,
+          gamesWon: totalGamesWon,
+          gamesLost: totalGamesLost,
+          gameDiff: totalGamesWon - totalGamesLost,
+        }
+      : {}),
     matches,
     longestWinStreak,
     currentStreak,
@@ -333,5 +483,5 @@ export function sanitizeRecapFilename(
     .replace(/-+$/g, '');
 
   const slug = normalized.length > 0 ? normalized : 'player';
-  return `brm-recap-${slug}-${style}-${background}.png`;
+  return `courtmatch-recap-${slug}-${style}-${background}.png`;
 }

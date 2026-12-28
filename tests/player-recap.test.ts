@@ -42,6 +42,7 @@ function makeLeaderboardFromRounds(
       gamesPlayed: 0,
       wins: 0,
       losses: 0,
+      draws: 0,
       pointsFor: 0,
       pointsAgainst: 0,
       pointDiff: 0,
@@ -110,9 +111,12 @@ function makeSnapshot(opts: {
       clubId: 'club-1',
       title: 'Dpro Tuesday Night',
       status: opts.endedAt ? 'completed' : 'active',
+      sport: 'badminton',
       format,
       genderRule: 'any',
       scheduleMode,
+      scoringMode: 'badminton_rally',
+      scoringConfig: {},
       courtCount: 2,
       targetScore: 21,
       totalRounds: null,
@@ -180,6 +184,7 @@ function makeRound(
       teamB: m.teamB,
       teamAScore: m.teamAScore,
       teamBScore: m.teamBScore,
+      scoreDetail: null,
       status: m.status ?? 'completed',
       updatedAt: '2026-12-15T12:20:00Z',
     })),
@@ -390,16 +395,78 @@ describe('Strava-Style Per-Session Player Recap (ZAY-52 / ZAY-53)', () => {
 
   it('sanitizes filenames safely across unicode, spaces, symbols, and long names', () => {
     expect(sanitizeRecapFilename('Raka Pratama!', 'noir_volt', 'poster')).toBe(
-      'brm-recap-raka-pratama-noir_volt-poster.png',
+      'courtmatch-recap-raka-pratama-noir_volt-poster.png',
     );
     expect(sanitizeRecapFilename('Éclair / Café #1', 'aqua_glass', 'overlay')).toBe(
-      'brm-recap-eclair-cafe-1-aqua_glass-overlay.png',
+      'courtmatch-recap-eclair-cafe-1-aqua_glass-overlay.png',
     );
     expect(sanitizeRecapFilename('   ***   ', 'blaze_heat', 'overlay')).toBe(
-      'brm-recap-player-blaze_heat-overlay.png',
+      'courtmatch-recap-player-blaze_heat-overlay.png',
     );
     const longSlug = sanitizeRecapFilename('A'.repeat(80), 'broadcast_card', 'poster');
-    expect(longSlug.length).toBeLessThanOrEqual(80);
+    expect(longSlug.length).toBeLessThanOrEqual(86);
+  });
+
+  it('computes Padel Mexicano points/draws and Padel Tournament sets/games/clutch wins', () => {
+    const players = [
+      makePlayer('p1', 'Raka'),
+      makePlayer('p2', 'Budi'),
+      makePlayer('p3', 'Candra'),
+      makePlayer('p4', 'Dodi'),
+    ];
+    // 1. Social Padel Mexicano with a draw (12-12)
+    const mexRounds = [
+      makeRound(1, [{ courtNumber: 1, teamA: ['p1', 'p2'], teamB: ['p3', 'p4'], teamAScore: 15, teamBScore: 9 }]),
+      makeRound(2, [{ courtNumber: 1, teamA: ['p1', 'p3'], teamB: ['p2', 'p4'], teamAScore: 12, teamBScore: 12 }]),
+    ];
+    const mexSnap = makeSnapshot({ players, rounds: mexRounds, scheduleMode: 'mexicano' });
+    mexSnap.session.sport = 'padel';
+    mexSnap.session.scoringMode = 'padel_social';
+    const mexRecap = computePlayerSessionRecap(mexSnap, 'p1')!;
+    expect(mexRecap.sport).toBe('padel');
+    expect(mexRecap.scoringMode).toBe('padel_social');
+    expect(mexRecap.americanoPoints).toBe(27);
+    expect(mexRecap.wins).toBe(1);
+    expect(mexRecap.draws).toBe(1);
+    expect(mexRecap.losses).toBe(0);
+
+    // 2. Tournament Padel with tiebreak 7-6 and 6-4 sets
+    const tourneyRounds = [
+      makeRound(1, [{ courtNumber: 1, teamA: ['p1', 'p2'], teamB: ['p3', 'p4'], teamAScore: 7, teamBScore: 6 }]),
+    ];
+    tourneyRounds[0]!.matches[0]!.scoreDetail = {
+      version: 1,
+      entryMode: 'quick',
+      sets: [
+        {
+          setNumber: 1,
+          gamesA: 7,
+          gamesB: 6,
+          tiebreakA: 9,
+          tiebreakB: 7,
+          isSuperTiebreak: false,
+          isComplete: true,
+          winner: 'A',
+        },
+      ],
+      currentGame: null,
+      isComplete: true,
+      winner: 'A',
+    };
+    const tourneySnap = makeSnapshot({ players, rounds: tourneyRounds });
+    tourneySnap.session.sport = 'padel';
+    tourneySnap.session.scoringMode = 'padel_tournament';
+    const tourneyRecap = computePlayerSessionRecap(tourneySnap, 'p1')!;
+    expect(tourneyRecap.sport).toBe('padel');
+    expect(tourneyRecap.scoringMode).toBe('padel_tournament');
+    expect(tourneyRecap.setsWon).toBe(1);
+    expect(tourneyRecap.setsLost).toBe(0);
+    expect(tourneyRecap.setDiff).toBe(1);
+    expect(tourneyRecap.gamesWon).toBe(7);
+    expect(tourneyRecap.gamesLost).toBe(6);
+    expect(tourneyRecap.gameDiff).toBe(1);
+    expect(tourneyRecap.clutchestWin?.scoreLabel).toBe('7-6');
+    expect(tourneyRecap.matches[0]?.setScoreLabel).toBe('7-6');
   });
 
   it('keeps complete EN and ID i18n key parity for all recap.* keys', () => {

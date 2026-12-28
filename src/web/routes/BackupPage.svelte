@@ -60,7 +60,7 @@
       const parsed = JSON.parse(text) as Partial<BackupEnvelopeV1>;
       if (
         parsed?.schemaVersion !== 1 ||
-        parsed?.app !== 'badminton-random-match' ||
+        (parsed?.app !== 'courtmatch' && parsed?.app !== 'badminton-random-match') ||
         !parsed?.data ||
         !Array.isArray(parsed.data.clubs) ||
         !Array.isArray(parsed.data.players) ||

@@ -5,6 +5,7 @@ import {
   type CreatePlayerInput,
   type Gender,
   type PlayerDto,
+  type Sport,
   type UpdateClubInput,
   type UpdatePlayerInput,
 } from '../../shared/types.js';
@@ -14,6 +15,7 @@ interface ClubRow {
   id: string;
   name: string;
   default_currency: string;
+  default_sport?: Sport;
   active_player_count?: number;
   created_at: string;
   updated_at: string;
@@ -35,6 +37,7 @@ function mapClub(row: ClubRow): ClubDto {
     id: row.id,
     name: row.name,
     defaultCurrency: row.default_currency,
+    defaultSport: row.default_sport ?? 'badminton',
     ...(row.active_player_count !== undefined
       ? { activePlayerCount: Number(row.active_player_count) }
       : {}),
@@ -65,6 +68,7 @@ export class ClubsRepository {
         c.id,
         c.name,
         c.default_currency,
+        c.default_sport,
         c.created_at,
         c.updated_at,
         COUNT(p.id) AS active_player_count
@@ -82,6 +86,7 @@ export class ClubsRepository {
         c.id,
         c.name,
         c.default_currency,
+        c.default_sport,
         c.created_at,
         c.updated_at,
         COUNT(p.id) AS active_player_count
@@ -97,15 +102,17 @@ export class ClubsRepository {
   async createClub(input: CreateClubInput, now: string): Promise<ClubDto> {
     const id = crypto.randomUUID();
     const currency = input.defaultCurrency ?? 'IDR';
+    const defaultSport: Sport = input.defaultSport ?? 'badminton';
     await this.db.execute(
-      `INSERT INTO clubs (id, name, default_currency, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [id, input.name, currency, now, now],
+      `INSERT INTO clubs (id, name, default_currency, default_sport, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [id, input.name, currency, defaultSport, now, now],
     );
     return {
       id,
       name: input.name,
       defaultCurrency: currency,
+      defaultSport,
       activePlayerCount: 0,
       createdAt: now,
       updatedAt: now,
@@ -120,16 +127,18 @@ export class ClubsRepository {
 
     const nextName = input.name ?? existing.name;
     const nextCurrency = input.defaultCurrency ?? existing.defaultCurrency;
+    const nextSport = input.defaultSport ?? existing.defaultSport;
 
     await this.db.execute(
-      `UPDATE clubs SET name = ?, default_currency = ?, updated_at = ? WHERE id = ?`,
-      [nextName, nextCurrency, now, clubId],
+      `UPDATE clubs SET name = ?, default_currency = ?, default_sport = ?, updated_at = ? WHERE id = ?`,
+      [nextName, nextCurrency, nextSport, now, clubId],
     );
 
     return {
       ...existing,
       name: nextName,
       defaultCurrency: nextCurrency,
+      defaultSport: nextSport,
       updatedAt: now,
     };
   }
