@@ -17,6 +17,7 @@
   import MorePage from './routes/MorePage.svelte';
   import PlayersPage from './routes/PlayersPage.svelte';
   import RankingPage from './routes/RankingPage.svelte';
+  import SessionLeaderboardPage from './routes/SessionLeaderboardPage.svelte';
 
   onMount(() => {
     app.init();
@@ -43,6 +44,7 @@
       case 'about':
         return t('more.about');
       case 'club-leaderboard':
+      case 'session-leaderboard':
         return t('nav.ranking');
     }
   });
@@ -65,6 +67,8 @@
 <div class="flex min-h-dvh flex-col bg-background text-foreground">
   {#if app.route.name === 'club-leaderboard'}
     <ClubLeaderboardPage clubId={app.route.clubId} />
+  {:else if app.route.name === 'session-leaderboard'}
+    <SessionLeaderboardPage sessionId={app.route.sessionId} />
   {:else}
     <TopBar title={topTitle} showBack={!app.isTopLevelRoute} {backFallback} />
 

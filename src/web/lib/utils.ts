@@ -43,6 +43,11 @@ export function getClubLeaderboardUrl(clubId: string): string {
   return `${origin}/leaderboard/${encodeURIComponent(clubId)}`;
 }
 
+export function getSessionLeaderboardUrl(sessionId: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/leaderboard/session/${encodeURIComponent(sessionId)}`;
+}
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {

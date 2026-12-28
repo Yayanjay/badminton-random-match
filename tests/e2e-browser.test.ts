@@ -265,13 +265,19 @@ describe('Playwright 375px Mobile Dual-Browser E2E Journeys (ZAY-38)', () => {
     await waitCount(playerPage.getByRole('button', { name: 'Enter score' }), 0);
     await waitCount(playerPage.getByRole('button', { name: 'Manage players' }), 0);
 
-    // 8. Session Leaderboard
+    // 8. Session Leaderboard (SessionLeaderboardTable + row expand)
     await hostPage.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'Ranking' }).click();
     await waitVisible(hostPage.getByRole('columnheader', { name: 'W', exact: true }));
+    await hostPage.locator('tbody tr').first().click();
+    await waitVisible(hostPage.getByText(/GP: 1 ·/));
 
-    // 9. Cost Splitter (More -> Cost split)
+    // 9. More page has NO duplicate Cost Splitter shortcut; open Cost Splitter via LivePage header
     await hostPage.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'More' }).click();
-    await hostPage.getByRole('button', { name: /Cost split/i }).click();
+    await waitVisible(hostPage.getByRole('button', { name: /Backup/i }));
+    await waitCount(hostPage.getByRole('button', { name: /Cost split|Patungan/i }), 0);
+
+    await hostPage.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'Live' }).click();
+    await hostPage.getByRole('button', { name: 'Cost split' }).click();
     await hostPage.locator('#cost-court').fill('120000');
     await hostPage.getByRole('button', { name: 'Save' }).click();
     await waitVisible(hostPage.getByText(/120[.,]000/));
@@ -1722,19 +1728,17 @@ describe('Playwright 375px/360px CourtMatch Multi-Sport & Padel E2E (ZAY-68)', (
     await waitVisible(rankingSportTabs);
     await assertNoHorizontalOverflow(hostPage, [375, 360]);
 
-    // 7b. Sport-filtered History Sessions & All-time ranking at 360px
+    // 7b. Sport-filtered History Session Archive directly (NO duplicate All-time ranking tab) at 360px
     await hostPage.goto(`${baseUrl}/history`, { waitUntil: 'networkidle' });
     await hostPage.setViewportSize({ width: 360, height: 667 });
+    await waitCount(hostPage.getByRole('tab', { name: /All-time ranking|Peringkat total/i }), 0);
+    await waitCount(hostPage.getByRole('tab', { name: /^Sessions$|^Sesi$/ }), 0);
     const historySportTabs = hostPage.getByRole('tablist', { name: 'Sport' });
     await waitVisible(historySportTabs);
     await historySportTabs.getByRole('tab', { name: 'Padel', exact: true }).click();
     await waitVisible(hostPage.getByText('Padel Mexicano E2E'));
     await waitVisible(hostPage.getByText('Mexicano', { exact: true }));
     await waitVisible(hostPage.getByText('Padel Tourney Bo3 E2E'));
-    await assertNoHorizontalOverflow(hostPage, [360]);
-
-    await hostPage.getByRole('tab', { name: 'All-time ranking', exact: true }).click();
-    await waitVisible(hostPage.getByText('Raka'));
     await assertNoHorizontalOverflow(hostPage, [360]);
 
     // 7c. Public /leaderboard/:clubId: defaults to club.defaultSport (Padel), lb.empty_sport on Badminton, filter persists across 5s polling, Session meta includes sport
@@ -1785,4 +1789,506 @@ describe('Playwright 375px/360px CourtMatch Multi-Sport & Padel E2E (ZAY-68)', (
     expect(unexpectedPlayerErrors).toEqual([]);
     expect(playerPaymentRequests).toEqual([]);
   }, 120_000);
+});
+
+describe('Playwright 375px/360px Direct Session Leaderboard Share Link (ZAY-73)', () => {
+  let browser: Browser;
+  let serverProc: ChildProcess | null = null;
+  let tmpDir: string;
+  let baseUrl: string;
+  let hostCtx: BrowserContext;
+  let visitorCtx: BrowserContext;
+  let hostPage: Page;
+  let visitorPage: Page;
+  const hostErrors: string[] = [];
+  const visitorErrors: string[] = [];
+  const visitorPageErrors: string[] = [];
+  const visitorPaymentRequests: string[] = [];
+  const visitorUnauthorized: string[] = [];
+
+  async function assertNoHorizontalOverflow(page: Page, widths: number[] = [375, 360]) {
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 667 });
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      expect(overflow, `horizontal overflow at ${width}px`).toBe(false);
+    }
+    await page.setViewportSize({ width: 375, height: 667 });
+  }
+
+  async function assertTouchTargetsAtLeast44(page: Page) {
+    const violations = await page.evaluate(() => {
+      const bad: string[] = [];
+      const els = Array.from(document.querySelectorAll<HTMLElement>('button, a[href]'));
+      for (const el of els) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        if (rect.height < 43.5 || rect.width < 43.5) {
+          bad.push(
+            `${el.tagName} "${(el.getAttribute('aria-label') || el.innerText || '').trim()}" ${Math.round(rect.width)}x${Math.round(rect.height)}`,
+          );
+        }
+      }
+      return bad;
+    });
+    expect(violations).toEqual([]);
+  }
+
+  async function assertCanvasRendered(page: Page) {
+    const canvas = page.getByTestId('recap-preview-canvas');
+    await waitVisible(canvas);
+    await expect
+      .poll(
+        () =>
+          canvas.evaluate((el) => {
+            const c = el as HTMLCanvasElement;
+            if (c.width !== 1080 || c.height !== 1920) return false;
+            const ctx = c.getContext('2d');
+            if (!ctx) return false;
+            const data = ctx.getImageData(0, 0, c.width, c.height).data;
+            for (let i = 3; i < data.length; i += 400) {
+              if ((data[i] ?? 0) > 100) return true;
+            }
+            return false;
+          }),
+        { timeout: 5000 },
+      )
+      .toBe(true);
+  }
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-e2e-zay73-'));
+    const port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = await startCompiledServer({
+      port,
+      dbPath: path.join(tmpDir, 'e2e-zay73.sqlite'),
+      hostPin: '737373',
+    });
+
+    browser = await launchChromium();
+
+    hostCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+    visitorCtx = await browser.newContext({
+      viewport: { width: 375, height: 667 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+
+    await hostCtx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+    await visitorCtx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+
+    await visitorCtx.addInitScript(() => {
+      window.addEventListener('securitypolicyviolation', (e) => {
+        console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI}`);
+      });
+    });
+
+    hostPage = await hostCtx.newPage();
+    visitorPage = await visitorCtx.newPage();
+
+    hostPage.on('pageerror', (err) => hostErrors.push(`pageerror: ${err.message}`));
+    hostPage.on('console', (msg) => {
+      if (msg.type() === 'error') hostErrors.push(`console.error: ${msg.text()}`);
+    });
+    visitorPage.on('pageerror', (err) => {
+      visitorPageErrors.push(`pageerror: ${err.message}`);
+      visitorErrors.push(`pageerror: ${err.message}`);
+    });
+    visitorPage.on('console', (msg) => {
+      if (msg.type() === 'error') visitorErrors.push(`console.error: ${msg.text()}`);
+    });
+    visitorPage.on('request', (req) => {
+      if (req.url().includes('/api/payment-accounts') || req.url().includes('payment-accounts')) {
+        visitorPaymentRequests.push(`${req.method()} ${req.url()}`);
+      }
+    });
+    visitorPage.on('response', (res) => {
+      if (res.status() === 401) {
+        visitorUnauthorized.push(`${res.status()} ${res.url()}`);
+      }
+    });
+  }, 30_000);
+
+  afterAll(async () => {
+    await hostCtx?.close().catch(() => {});
+    await visitorCtx?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await stopServer(serverProc);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('supports canonical /leaderboard/session/:id links, clean Club Hub, unified Club/Session link labels, and shared SessionLeaderboardTable at 360px/375px', async () => {
+    // Unlock Host and seed two clubs (Club Alpha & Club Beta) + an earlier completed session for Club Alpha + an active unscored session
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('button', { name: 'Read only' }).click();
+    await enterPinInModal(hostPage, '737373');
+    await waitVisible(hostPage.getByRole('button', { name: 'Host' }));
+
+    const seeded = await hostPage.evaluate(async () => {
+      async function apiJson<T>(url: string, method: string, body?: unknown): Promise<T> {
+        const res = await fetch(url, {
+          method,
+          headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        if (!res.ok) throw new Error(`${method} ${url} failed: ${res.status} ${await res.text()}`);
+        return (await res.json()) as T;
+      }
+
+      const clubA = await apiJson<{ club: { id: string } }>('/api/clubs', 'POST', {
+        name: 'Club Shuttle Alpha',
+      });
+      const clubB = await apiJson<{ club: { id: string } }>('/api/clubs', 'POST', {
+        name: 'Club Shuttle Beta',
+      });
+
+      const playersA = await apiJson<{ players: { id: string; name: string }[] }>(
+        `/api/clubs/${encodeURIComponent(clubA.club.id)}/players`,
+        'POST',
+        {
+          players: [{ name: 'Ayu' }, { name: 'Bima' }, { name: 'Citra' }, { name: 'Danu' }],
+        },
+      );
+      const playersB = await apiJson<{ players: { id: string; name: string }[] }>(
+        `/api/clubs/${encodeURIComponent(clubB.club.id)}/players`,
+        'POST',
+        {
+          players: [{ name: 'Edo' }, { name: 'Fina' }, { name: 'Gilang' }, { name: 'Hani' }],
+        },
+      );
+
+      interface Snap {
+        session: { id: string };
+        players: { id: string; displayName: string }[];
+        rounds: { matches: { id: string; teamA: string[]; teamB: string[] }[] }[];
+      }
+
+      // Earlier completed session for Club Alpha (for deep-link test)
+      const earlierSess = await apiJson<Snap>('/api/sessions', 'POST', {
+        clubId: clubA.club.id,
+        title: 'Alpha Earlier Completed',
+        format: 'doubles',
+        scheduleMode: 'round_by_round',
+        courtCount: 1,
+        players: playersA.players.map((p) => ({ playerId: p.id, displayName: p.name })),
+        generateFirstRound: true,
+      });
+      const earlierMatch = earlierSess.rounds[0]!.matches[0]!;
+      await apiJson(`/api/matches/${encodeURIComponent(earlierMatch.id)}/score`, 'PATCH', {
+        teamAScore: 21,
+        teamBScore: 9,
+      });
+      await apiJson(`/api/sessions/${encodeURIComponent(earlierSess.session.id)}`, 'PATCH', {
+        status: 'completed',
+      });
+
+      // Completed session for Club Beta (must NEVER leak into Club Alpha deep link)
+      const clubBSess = await apiJson<Snap>('/api/sessions', 'POST', {
+        clubId: clubB.club.id,
+        title: 'Beta Secret Session',
+        format: 'doubles',
+        scheduleMode: 'round_by_round',
+        courtCount: 1,
+        players: playersB.players.map((p) => ({ playerId: p.id, displayName: p.name })),
+        generateFirstRound: true,
+      });
+      const betaMatch = clubBSess.rounds[0]!.matches[0]!;
+      await apiJson(`/api/matches/${encodeURIComponent(betaMatch.id)}/score`, 'PATCH', {
+        teamAScore: 21,
+        teamBScore: 15,
+      });
+      await apiJson(`/api/sessions/${encodeURIComponent(clubBSess.session.id)}`, 'PATCH', {
+        status: 'completed',
+      });
+
+      // Active Club Alpha session (initially 0 scored matches!)
+      const activeSess = await apiJson<Snap>('/api/sessions', 'POST', {
+        clubId: clubA.club.id,
+        title: 'Alpha Friday Night',
+        format: 'doubles',
+        scheduleMode: 'round_by_round',
+        courtCount: 1,
+        players: playersA.players.map((p) => ({ playerId: p.id, displayName: p.name })),
+        generateFirstRound: true,
+      });
+
+      return {
+        clubAId: clubA.club.id,
+        clubBId: clubB.club.id,
+        earlierSessionId: earlierSess.session.id,
+        clubBSessionId: clubBSess.session.id,
+        activeSessionId: activeSess.session.id,
+        activeMatchId: activeSess.rounds[0]!.matches[0]!.id,
+      };
+    });
+
+    const expectedSessionUrl = `${baseUrl}/leaderboard/session/${encodeURIComponent(seeded.activeSessionId)}`;
+    const expectedClubUrl = `${baseUrl}/leaderboard/${encodeURIComponent(seeded.clubAId)}`;
+
+    // a1) Active club session BEFORE match 1 is scored:
+    // Session link button exists on LivePage (Host + Read-Only) and RankingPage ("This session")
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await waitVisible(hostPage.getByRole('heading', { name: 'Alpha Friday Night' }));
+    const liveShareBtn = hostPage.getByRole('button', { name: 'Session link' });
+    await waitVisible(liveShareBtn);
+    await liveShareBtn.click();
+    await waitVisible(hostPage.getByText('Session leaderboard link copied.'));
+    expect(await hostPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedSessionUrl);
+    await assertNoHorizontalOverflow(hostPage, [360, 375]);
+
+    // Read-Only visitor on LivePage also sees Session link button cleanly at 360px
+    await visitorPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await waitVisible(visitorPage.getByRole('button', { name: 'Session link' }));
+    await assertNoHorizontalOverflow(visitorPage, [360, 375]);
+
+    // RankingPage ("This session") BEFORE match 1 is scored also has Session link button
+    await hostPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Ranking' })
+      .click();
+    await waitVisible(hostPage.getByText('No finished matches yet.'));
+    const rankingShareBtn = hostPage.getByRole('button', { name: 'Session link' });
+    await waitVisible(rankingShareBtn);
+    await rankingShareBtn.click();
+    expect(await hostPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedSessionUrl);
+
+    // RankingPage ("All-time") Club link button copies /leaderboard/:clubId distinctly from Session link
+    await hostPage.getByRole('tab', { name: 'All-time', exact: true }).click();
+    const clubCombo = hostPage.getByRole('combobox', { name: 'Club' });
+    await waitVisible(clubCombo);
+    await clubCombo.click();
+    const clubListboxId = await clubCombo.getAttribute('aria-controls');
+    expect(clubListboxId).toBeTruthy();
+    await hostPage
+      .locator(`#${clubListboxId}`)
+      .getByRole('option', { name: /Club Shuttle Alpha/ })
+      .click();
+    const rankingClubLinkBtn = hostPage.getByRole('button', { name: 'Club link', exact: true });
+    await waitVisible(rankingClubLinkBtn);
+    await rankingClubLinkBtn.click();
+    await waitVisible(hostPage.getByText('Leaderboard link copied'));
+    expect(await hostPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedClubUrl);
+
+    // PlayersPage: Host Club actions dropdown has "Club link" & Read-Only icon button has "Club link"
+    await hostPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Players' })
+      .click();
+    const clubActionsBtn = hostPage.getByRole('button', { name: 'Club actions' });
+    await waitVisible(clubActionsBtn);
+    await clubActionsBtn.click();
+    const clubMenuId = await clubActionsBtn.getAttribute('aria-controls');
+    expect(clubMenuId).toBeTruthy();
+    const clubLinkMenuItem = hostPage
+      .locator(`#${clubMenuId}`)
+      .getByRole('menuitem', { name: 'Club link', exact: true });
+    await waitVisible(clubLinkMenuItem);
+    await clubLinkMenuItem.click();
+    expect(await hostPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedClubUrl);
+
+    await visitorPage
+      .getByRole('navigation', { name: 'Primary' })
+      .getByRole('button', { name: 'Players' })
+      .click();
+    const visitorClubLinkBtn = visitorPage.getByRole('button', { name: 'Club link', exact: true });
+    await waitVisible(visitorClubLinkBtn);
+    await visitorClubLinkBtn.click();
+    expect(await visitorPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedClubUrl);
+
+    // Open /leaderboard/session/:sessionId while 0 matches scored -> Live badge, Session link, empty card
+    await visitorPage.goto(expectedSessionUrl, { waitUntil: 'networkidle' });
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Alpha Friday Night' }));
+    await waitVisible(visitorPage.locator('header').getByText('Live', { exact: true }));
+    await waitVisible(visitorPage.getByText('No finished matches yet.'));
+    await waitVisible(visitorPage.getByRole('button', { name: 'Session link' }));
+    await waitVisible(visitorPage.getByRole('link', { name: 'All-time club' }));
+    await waitCount(visitorPage.getByRole('button', { name: /Read only|Host/i }), 0);
+    await waitCount(visitorPage.getByRole('navigation', { name: 'Primary' }), 0);
+
+    // Score match 1 via API, then reload /leaderboard/session/:sessionId in Read-Only visitor
+    await hostPage.evaluate(async (matchId) => {
+      const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/score`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ teamAScore: 21, teamBScore: 14 }),
+      });
+      if (!res.ok) throw new Error(`score failed: ${res.status}`);
+    }, seeded.activeMatchId);
+
+    // a2) Active scored club session on /leaderboard/session/:sessionId:
+    // Live badge, All-time club pill, SessionLeaderboardTable + row expand, header & per-player Share Recap 9:16 canvas
+    await visitorPage.goto(expectedSessionUrl, { waitUntil: 'networkidle' });
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Alpha Friday Night' }));
+    await waitVisible(visitorPage.locator('header').getByText('Live', { exact: true }));
+    await waitVisible(visitorPage.getByRole('link', { name: 'All-time club' }));
+    await waitVisible(visitorPage.getByText('+7', { exact: true }));
+    await visitorPage.locator('tbody tr').first().click();
+    await waitVisible(visitorPage.getByText(/GP: 1 · 21–14/));
+
+    // Session link button on standalone page works & copies full URL
+    await visitorPage.getByRole('button', { name: 'Session link' }).click();
+    await waitVisible(visitorPage.getByText('Session leaderboard link copied.'));
+    expect(await visitorPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedSessionUrl);
+
+    // Header Share recap CTA -> ShareRecapSheet with rendered 9:16 canvas
+    await visitorPage.getByRole('button', { name: 'Share recap', exact: true }).click();
+    const recapDialog = visitorPage.getByRole('dialog', { name: 'Share recap' });
+    await waitVisible(recapDialog);
+    await assertCanvasRendered(visitorPage);
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Per-player Share icon button -> ShareRecapSheet with rendered 9:16 canvas
+    await visitorPage.getByRole('button', { name: 'Share recap Ayu' }).click();
+    await waitVisible(recapDialog);
+    await assertCanvasRendered(visitorPage);
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Verify zero horizontal overflow at 360px/375px and all interactive targets >= 44x44px
+    await assertNoHorizontalOverflow(visitorPage, [360, 375]);
+    await assertTouchTargetsAtLeast44(visitorPage);
+
+    // b) Host clicks End Session -> HistoryDetailPage has distinct Session link + Share recap & SessionLeaderboardTable
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+    await hostPage.getByRole('button', { name: 'End session' }).click();
+    await hostPage.getByRole('alertdialog').getByRole('button', { name: 'End session' }).click();
+    await waitVisible(hostPage.getByRole('button', { name: 'Session link', exact: true }));
+    await waitVisible(hostPage.getByRole('button', { name: 'Share recap', exact: true }));
+    await hostPage.locator('tbody tr').first().click();
+    await waitVisible(hostPage.getByText(/GP: 1 · 21–14/));
+    await hostPage.getByRole('button', { name: 'Session link', exact: true }).click();
+    expect(await hostPage.evaluate(() => navigator.clipboard.readText())).toBe(expectedSessionUrl);
+
+    // Reopen the EXACT same /leaderboard/session/:sessionId URL -> Completed badge (NOT "No session in progress")
+    await visitorPage.goto(expectedSessionUrl, { waitUntil: 'networkidle' });
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Alpha Friday Night' }));
+    await waitVisible(visitorPage.locator('header').getByText('Completed', { exact: true }));
+    await waitCount(visitorPage.getByText('No session in progress'), 0);
+    await waitVisible(visitorPage.getByText('+7', { exact: true }));
+
+    // Both header & per-player Share recap still work after End Session!
+    await visitorPage.getByRole('button', { name: 'Share recap', exact: true }).click();
+    await waitVisible(recapDialog);
+    await assertCanvasRendered(visitorPage);
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    await visitorPage.getByRole('button', { name: 'Share recap Bima' }).click();
+    await waitVisible(recapDialog);
+    await assertCanvasRendered(visitorPage);
+    await recapDialog.getByRole('button', { name: 'Close' }).click();
+    await recapDialog.waitFor({ state: 'hidden', timeout: 5000 });
+
+    // Bilingual ID/EN toggle on standalone session page
+    await visitorPage.getByRole('button', { name: 'ID', exact: true }).click();
+    await waitVisible(visitorPage.locator('header').getByText('Selesai', { exact: true }));
+    await waitVisible(visitorPage.getByRole('button', { name: 'Link sesi' }));
+    await waitVisible(visitorPage.getByRole('link', { name: 'Klasemen klub' }));
+    await visitorPage.getByRole('button', { name: 'EN', exact: true }).click();
+    await waitVisible(visitorPage.locator('header').getByText('Completed', { exact: true }));
+
+    await assertNoHorizontalOverflow(visitorPage, [360, 375]);
+    await assertTouchTargetsAtLeast44(visitorPage);
+
+    // c) Ad-hoc non-club session (clubId: null) created via API -> works cleanly & omits All-time club pill
+    const adHocSessionId = await hostPage.evaluate(async () => {
+      const createRes = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clubId: null,
+          title: 'Ad-hoc Sunday Mabar',
+          format: 'doubles',
+          scheduleMode: 'round_by_round',
+          courtCount: 1,
+          players: [
+            { displayName: 'Guest 1' },
+            { displayName: 'Guest 2' },
+            { displayName: 'Guest 3' },
+            { displayName: 'Guest 4' },
+          ],
+          generateFirstRound: true,
+        }),
+      });
+      if (!createRes.ok) throw new Error(`ad-hoc create failed: ${createRes.status}`);
+      const snap = (await createRes.json()) as {
+        session: { id: string };
+        rounds: { matches: { id: string }[] }[];
+      };
+      const scoreRes = await fetch(
+        `/api/matches/${encodeURIComponent(snap.rounds[0]!.matches[0]!.id)}/score`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ teamAScore: 21, teamBScore: 11 }),
+        },
+      );
+      if (!scoreRes.ok) throw new Error(`ad-hoc score failed: ${scoreRes.status}`);
+      return snap.session.id;
+    });
+
+    await visitorPage.goto(
+      `${baseUrl}/leaderboard/session/${encodeURIComponent(adHocSessionId)}`,
+      { waitUntil: 'networkidle' },
+    );
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Ad-hoc Sunday Mabar' }));
+    await waitVisible(visitorPage.locator('header').getByText('Live', { exact: true }));
+    await waitVisible(visitorPage.getByText('+10', { exact: true }));
+    await waitCount(visitorPage.getByRole('link', { name: /All-time club|Klasemen klub/i }), 0);
+    await assertNoHorizontalOverflow(visitorPage, [360, 375]);
+
+    // d) /leaderboard/:clubId stays clean as Club Hub (no ?session= deep-link override, no redundant Session link button, strict club isolation)
+    await visitorPage.goto(
+      `${baseUrl}/leaderboard/${encodeURIComponent(seeded.clubAId)}?session=${encodeURIComponent(seeded.earlierSessionId)}`,
+      { waitUntil: 'networkidle' },
+    );
+    await waitVisible(visitorPage.getByRole('heading', { name: 'Club Shuttle Alpha' }));
+    expect(
+      await visitorPage.getByRole('tab', { name: 'All-time', exact: true }).getAttribute('aria-selected'),
+    ).toBe('true');
+
+    // Switch to Session tab -> recent club sessions switcher + Share recap + SessionLeaderboardTable (NO redundant Session link button, NO Club Beta leak)
+    await visitorPage.getByRole('tab', { name: 'Session', exact: true }).click();
+    const sessionSelect = visitorPage.getByRole('combobox', { name: 'Select session' });
+    await waitVisible(sessionSelect);
+    await waitVisible(visitorPage.getByRole('button', { name: 'Share recap', exact: true }));
+    await waitCount(visitorPage.getByRole('button', { name: /Session link|Share link/i }), 0);
+    await visitorPage.locator('tbody tr').first().click();
+    await waitVisible(visitorPage.getByText(/GP: 1 ·/));
+    expect(await visitorPage.locator('main').innerText()).not.toContain('Beta Secret Session');
+    expect(await visitorPage.locator('main').innerText()).not.toContain('Edo');
+    await assertNoHorizontalOverflow(visitorPage, [360, 375]);
+    await assertTouchTargetsAtLeast44(visitorPage);
+
+    // Assert zero errors before testing 404 route
+    expect(visitorErrors).toEqual([]);
+    expect(visitorUnauthorized).toEqual([]);
+    expect(visitorPaymentRequests).toEqual([]);
+
+    // e) Unknown/deleted sessionId shows clean "Session not found" card with zero crash
+    await visitorPage.goto(`${baseUrl}/leaderboard/session/00000000-0000-0000-0000-000000000404`, {
+      waitUntil: 'networkidle',
+    });
+    await waitVisible(visitorPage.getByText('Session not found').first());
+    await waitVisible(
+      visitorPage.getByText('This session link may be wrong or the session was deleted.'),
+    );
+    await assertNoHorizontalOverflow(visitorPage, [360, 375]);
+
+    const unexpectedVisitorErrors = visitorErrors.filter(
+      (e) => !e.includes('404 (Not Found)'),
+    );
+    expect(visitorPageErrors).toEqual([]);
+    expect(unexpectedVisitorErrors).toEqual([]);
+    expect(visitorUnauthorized).toEqual([]);
+    expect(visitorPaymentRequests).toEqual([]);
+    expect(hostErrors.filter((e) => !e.includes('401 (Unauthorized)'))).toEqual([]);
+  }, 90_000);
 });

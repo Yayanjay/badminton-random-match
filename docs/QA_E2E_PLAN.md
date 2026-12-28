@@ -190,3 +190,111 @@ Non-blocking notes (carry-over / v1.1 polish):
 2. In `src/shared/validation.ts` / `stats.repo.ts` (previously noted in `ZAY-67` review), `targetScore` defaults to `24` for `padel_tournament` (ignored), live tiebreak is capped at `MAX_POINT_HISTORY` (`300`) vs `<=99` in quick mode, and `tourneyMatches` query can be scoped per club in a future cleanup.
 3. Native Web Share API on physical iOS/Android devices and live production D1 write flows after applying migration `0004` remain unverified (out of scope for local QA; no `wrangler d1 migrations apply` or `wrangler deploy` executed).
 
+---
+
+## Direct Session Leaderboard Share Link QA Plan (`ZAY-74`)
+
+Independently verifies `ZAY-73` (`/leaderboard/session/:sessionId`, `/leaderboard/:clubId?session=:sessionId` deep-link, and `Share link` entry points across the app). Pure frontend feature: zero backend or DB migration changes.
+
+### H. Acceptance Verification Matrix
+
+| Area | Verification Scope | Method | Status |
+|---|---|---|---|
+| **Backend/DB Purity** | Zero changes under `src/server/` or `migrations/` | `git diff --stat -- src/server migrations` | PASS (empty diff) |
+| **Typecheck & Build** | `npm run typecheck` (`tsc --noEmit` + `svelte-check`), `npm run build` | CLI | PASS (0 errors, 0 warnings; built in `3.26s`, PWA precache 11 entries, `565.05 KiB`) |
+| **Full Test Suite** | All 11 test files (unit, API, property, security, payment, recap, multi-sport, E2E) | `npm test` | PASS (`11/11` files, `87/87` tests in `69.82s`) |
+| **E2E Flake Check** | 2 consecutive repeat runs of `tests/e2e-browser.test.ts` | `npx vitest run` ×2 | PASS (Run 1: `7/7` in `68.35s`; Run 2: `7/7` in `65.64s`; 0 flakes) |
+| **i18n & DOM Hygiene** | EN/ID key parity, `{@html}`, unsafe DOM sinks, emoji chrome | Node + grep | PASS (`469/469` keys, 0 missing/empty, 0 `{@html}`, 0 unsafe sinks, 0 emojis in `SessionLeaderboardPage.svelte`) |
+| **Active Session Direct Link** | `/leaderboard/session/:sessionId` live green badge, Padel Mexicano `D` col, ETag/304 5s polling, header + row `Share Activity` 9:16 `<canvas>` | Independent Playwright probe (`360px`/`375px`) | PASS (`W/"b1c4f643db8098f7" -> 304`, 2 polls, `PADEL · MEXICANO` canvas) |
+| **Post-End Session Persistence** | Exact same URL after `PATCH /api/sessions/:id { status: 'completed' }` (live transition + fresh reload): `Completed` badge, polling stops, never `"No active session"`, header + row `Share Activity` render canvas | Independent Playwright probe | PASS (0 polls in 6s after `Completed`, header + row canvas OK) |
+| **Ad-hoc Session (`clubId: null`)** | Renders cleanly without `All-time club` pill, `Completed` badge, working `Share Activity` canvas | Independent Playwright probe | PASS |
+| **Club Deep-link & Isolation** | `/leaderboard/:clubId?session=:sessionId` opens `Session` tab; cross-club `sessionId` leaks 0 data | Independent Playwright probe | PASS (`ClubA?session=B` leaked 0 bytes) |
+| **Invalid / Truncated UUID 404** | 35-char truncated club UUID (`b8bfd891-35bc-4622-92e6-5e634297279`) & invalid `sessionId` (`non-existent`) render clean not-found states with 0 crash | Independent Playwright probe | PASS (`Club not found` & `Session not found`) |
+| **Copy Link Entry Points & Touch Targets** | `LivePage` (Host & Read-Only), `RankingPage` (0 scored & >0 scored), `SessionLeaderboardPage`, `ClubLeaderboardPage`, `HistoryDetailPage` copy full 36-char UUID URL, `>=44px` height, zero overflow at `360px`/`375px` | Independent Playwright probe | PASS (all `44px`, full 36-char UUID URL) |
+| **Security, CSP & Privacy** | CSP on `/leaderboard/session/*` (`font-src 'self'`, `img-src 'self' data:`), 0 `/api/payment-accounts` calls, 0 unexpected console/page/CSP errors | Independent Playwright probe | PASS |
+
+### I. Final Verification Result (`ZAY-74`, 2026-12-28)
+
+Verdict: **VERDICT: PASS** — **0 blocking defects**, **1 non-blocking operational note**.
+
+| Check | Command / Source | Result |
+|---|---|---|
+| Backend/DB diff | `git diff --stat -- src/server migrations` | PASS — empty (pure frontend change) |
+| Types & Svelte a11y | `npm run typecheck` | PASS — `tsc` clean, `svelte-check` 0 errors / 0 warnings |
+| Production build | `npm run build` | PASS — `3.26s`; PWA SW precache 11 entries (`565.05 KiB`) |
+| Full regression suite | `npm test` | PASS — `11/11` files, `87/87` tests (`69.82s`) |
+| E2E repeatability (Run 1) | `npx vitest run tests/e2e-browser.test.ts` | PASS — `7/7` tests (`68.35s`, tests `67.90s`) |
+| E2E repeatability (Run 2) | `npx vitest run tests/e2e-browser.test.ts` | PASS — `7/7` tests (`65.64s`, tests `65.02s`) |
+| i18n parity & DOM safety | Node parity script + grep | PASS — `469/469` EN/ID keys, 0 `{@html}`, 0 unsafe DOM sinks, 0 emojis |
+| Independent QA edge probe | `scratch/zay74-probe.mjs` (outside repo) against `dist/server/entry-node.js` + SQLite | PASS — `11/11` checks |
+
+Independent probe summary (`11/11` PASS):
+1. CSP headers on `/leaderboard/session/*` enforce `font-src 'self'` and `img-src 'self' data:`.
+2. `GET /api/sessions/:id` returns weak ETag and responds `304 Not Modified` on matching `If-None-Match`.
+3. `Share link` (0-scored & Live) on `LivePage` (Host `44px`, Read-Only `44px`) and `RankingPage` (`44px`) copies the full untruncated 36-char UUID URL.
+4. `RankingPage` (>0 scored) `Share link` copies the full 36-char UUID URL.
+5. Active `/leaderboard/session/:id` (Padel Mexicano): `Live` badge, `D` column, active 5s ETag polling (2 requests), `Share link` (`44px`), header `Share recap` (`44px`), row `Share recap` (`44px`), and `PADEL · MEXICANO` 9:16 `<canvas>`.
+6. Post-End Session persistence (`PATCH /api/sessions/:id { status: 'completed' }`): live transition & fresh reload both show `Completed`, 0 polls over 6s, never shows `"No active session"`, and both header & row `Share Activity` render the 9:16 `<canvas>`.
+7. `HistoryDetailPage` `Share link` (`44px`) copies the full 36-char UUID URL with zero overflow at `360px`/`375px`.
+8. Ad-hoc non-club session (`clubId: null`) hides the `All-time club` pill, shows `Completed`, and renders `Share Activity` canvas cleanly.
+9. Club deep-link `/leaderboard/:clubId?session=:sessionId` opens the `Session` tab (`Share link` `44px`); cross-club `ClubA?session=B` leaks 0 bytes of Club B data.
+10. Truncated 35-char club UUID (`b8bfd891-35bc-4622-92e6-5e634297279`) shows `Club not found` and invalid `sessionId` (`non-existent`) shows `Session not found` with zero crash or overflow.
+11. Zero `/api/payment-accounts` calls on public routes, zero unexpected console/page/CSP errors.
+
+Non-blocking note:
+1. The user-reported link `https://badminton-random-match.zayyanabdillah.workers.dev/leaderboard/b8bfd891-35bc-4622-92e6-5e634297279` contains a truncated 35-char club UUID (missing 1 hex character from the standard 36-char UUID). The app correctly handles it as `Club not found` with zero crash or data leak; the new `Share link` buttons always copy the full untruncated 36-char UUID URL.
+
+---
+
+## Feature Deduplication Cleanup QA Plan (`ZAY-76`)
+
+Independently verifies `ZAY-75` (Option 1 full feature deduplication: single canonical `/leaderboard/session/:sessionId` share URL, shared `SessionLeaderboardTable.svelte` across all 4 hosts, `HistoryPage` archive-only cleanup, `MorePage` shortcut cleanup, and unified `Club link` / `Session link` / `Share recap` icons & labels). Pure frontend refactor: zero backend or DB migration changes.
+
+### J. Acceptance Verification Matrix
+
+| Area | Verification Scope | Method | Status |
+|---|---|---|---|
+| **Backend/DB Purity** | Zero changes under `src/server/` or `migrations/` | `git diff --stat -- src/server migrations` | PASS (empty diff) |
+| **Typecheck & Build** | `npm run typecheck` (`tsc --noEmit` + `svelte-check`), `npm run build` | CLI | PASS (0 errors, 0 warnings; built in `2.87s`, PWA precache 11 entries, `535.87 KiB`, JS bundle `458.91 kB`) |
+| **Full Test Suite** | All 11 test files (unit, API, property, security, payment, recap, multi-sport, E2E) | `npm test` | PASS (`11/11` files, `87/87` tests in `66.55s`) |
+| **E2E Flake Check** | 2 consecutive repeat runs of `tests/e2e-browser.test.ts` | `npx vitest run` ×2 | PASS (Run 1: `7/7` in `66.23s`; Run 2: `7/7` in `65.42s`; 0 flakes) |
+| **i18n & DOM Hygiene** | EN/ID key parity, `{@html}`, unsafe DOM sinks, emoji chrome | Node + grep | PASS (`466/466` keys, 0 missing/empty, 0 `{@html}`, 0 unsafe sinks, 0 emojis in `SessionLeaderboardTable.svelte` & `SessionLeaderboardPage.svelte`) |
+| **Shared `SessionLeaderboardTable`** | Renders cleanly with expandable rows + per-player `Share2` (`>=44px`) across all 4 hosts (`SessionLeaderboardPage`, `ClubLeaderboardPage`, `RankingPage`, `HistoryDetailPage`) for Badminton Rally & Padel Mexicano | Independent Playwright probe (`360px`/`375px`) | PASS |
+| **Canonical Session URL & Post-End** | `/leaderboard/session/:sessionId` works live (5s ETag polling), persists `Completed` after `End Session` (0 polls in 6s, header + row `Share2` canvas), ad-hoc (`clubId: null`) hides `All-time club` pill, 404 renders `Session not found` | Independent Playwright probe | PASS |
+| **Club Hub Cleanup** | `/leaderboard/:clubId?session=:sessionId` defaults to `All-time` (no duplicate deep-link); `Session` tab has 0 redundant `Session link` / `Share link` buttons; strict club isolation & row `Share2` intact | Independent Playwright probe | PASS |
+| **HistoryPage & MorePage Cleanup** | `HistoryPage` renders Session Archive directly (0 duplicate `All-time`/`Sessions` tabs); `MorePage` shows only Language, Backup & restore, About & license (0 duplicate Cost Splitter row) | Independent Playwright probe | PASS |
+| **Unified Share Labels & Touch Targets** | `Club link` / `Link klub` (`PlayersPage` & `RankingPage` All-time), `Session link` / `Link sesi` (`LivePage`, `RankingPage` This session, `HistoryDetailPage`, `SessionLeaderboardPage`), `Share recap` / `Bagikan recap` (`ShareRecapSheet`), `>=44px` height, 0px overflow at `360px`/`375px` | Independent Playwright probe | PASS (`44px` across all buttons, full 36-char UUID URLs) |
+| **Security, CSP & Privacy** | CSP (`font-src 'self'`, `img-src 'self' data:`), 0 `/api/payment-accounts` calls on public routes, 0 unexpected console/page/CSP errors | Independent Playwright probe | PASS |
+
+### K. Final Verification Result (`ZAY-76`, 2026-12-28)
+
+Verdict: **VERDICT: PASS** — **0 blocking defects**, **1 non-blocking note**.
+
+| Check | Command / Source | Result |
+|---|---|---|
+| Backend/DB diff | `git diff --stat -- src/server migrations` | PASS — empty (pure frontend refactor) |
+| Types & Svelte a11y | `npm run typecheck` | PASS — `tsc` clean, `svelte-check` 0 errors / 0 warnings |
+| Production build | `npm run build` | PASS — `2.87s`; PWA SW precache 11 entries (`535.87 KiB`) |
+| Full regression suite | `npm test` | PASS — `11/11` files, `87/87` tests (`66.55s`) |
+| E2E repeatability (Run 1) | `npx vitest run tests/e2e-browser.test.ts` | PASS — `7/7` tests (`66.23s`, tests `65.80s`) |
+| E2E repeatability (Run 2) | `npx vitest run tests/e2e-browser.test.ts` | PASS — `7/7` tests (`65.42s`, tests `64.84s`) |
+| i18n parity & DOM safety | Node parity script + grep | PASS — `466/466` EN/ID keys, 0 `{@html}`, 0 unsafe sinks, 0 emojis |
+| Independent QA edge probe | `scratch/zay76-probe.mjs` (outside repo) against `dist/server/entry-node.js` + SQLite | PASS — `10/10` checks |
+
+Independent probe summary (`10/10` PASS):
+1. CSP headers on `/leaderboard/session/*` enforce `font-src 'self'` and `img-src 'self' data:`.
+2. `RankingPage` labels & shared table: `Session link` (`44px`), `Club link` (`44px`, copies full 36-char `/leaderboard/:clubId`), row `Share2` (`44px`), and `LivePage` `Session link` (`44px`).
+3. `PlayersPage` `Club link` menu action copies full 36-char `/leaderboard/:clubId` URL.
+4. `HistoryPage` renders archive directly with 0 duplicate `All-time` / `Sessions` tabs.
+5. `MorePage` shows only Language, Backup & restore, and About & license (0 duplicate Cost Splitter row).
+6. `HistoryDetailPage` shared Badminton table + `Session link` (`44px`) + row `Share2` OK.
+7. `SessionLeaderboardPage` live Padel Mexicano polling -> `Completed` (0 polls in 6s) -> reload, `Session link` (`44px`), and `Share2` 9:16 canvas OK.
+8. Ad-hoc (`clubId: null`) hides `All-time club` pill; invalid `sessionId` shows `Session not found`.
+9. `ClubLeaderboardPage` defaults to `All-time` even with `?session=`, has 0 redundant `Session link`/`Share link` buttons on Session tab, renders shared table + row `Share2`, and enforces strict club isolation.
+10. Zero `/api/payment-accounts` calls on public routes, zero unexpected console/page/CSP errors.
+
+Non-blocking note:
+1. Unused i18n key `lb.share_leaderboard` remains in `en.json`/`id.json` (previously flagged by `ZAY-75` reviewer) and can be pruned in a future cleanup.
+
+
+

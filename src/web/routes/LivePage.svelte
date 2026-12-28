@@ -7,6 +7,7 @@
     CircleCheck,
     Handshake,
     Info,
+    Link2,
     Lock,
     Play,
     Receipt,
@@ -22,7 +23,7 @@
     getTourneyFormatShortLabel,
   } from '$lib/scoring-display';
   import { app } from '$lib/stores/app.svelte';
-  import { cn, formatTime } from '$lib/utils';
+  import { cn, copyTextToClipboard, formatTime, getSessionLeaderboardUrl } from '$lib/utils';
   import type { CourtQueueSlotDto, MatchDto, RoundDto, SessionPlayerDto } from '$shared/types';
   import ManagePlayersSheet from '$lib/components/ManagePlayersSheet.svelte';
   import ScoreEntrySheet from '$lib/components/ScoreEntrySheet.svelte';
@@ -375,6 +376,16 @@
     }
   }
 
+  async function copySessionLeaderboardLink() {
+    if (!snapshot) return;
+    const ok = await copyTextToClipboard(getSessionLeaderboardUrl(snapshot.session.id));
+    if (ok) {
+      app.toast(t('lb.session_link_copied'), 'success');
+    } else {
+      app.toast(t('err.generic'), 'error');
+    }
+  }
+
   async function endSession() {
     if (!snapshot || busy) return;
     endSessionConfirmOpen = false;
@@ -421,7 +432,7 @@
     </Card>
   {:else}
     <!-- Session Header -->
-    <div class="flex items-start justify-between gap-3">
+    <div class="flex items-start justify-between gap-2">
       <div class="min-w-0">
         <h2 class="truncate text-2xl font-bold leading-tight tracking-tight text-foreground">
           {snapshot.session.title}
@@ -431,15 +442,30 @@
         </p>
       </div>
 
-      <Button
-        variant="outline"
-        size="sm"
-        class="shrink-0"
-        onclick={() => app.navigate(`/cost/${encodeURIComponent(snapshot.session.id)}`)}
-      >
-        <Receipt size={16} />
-        <span class="hidden sm:inline">{t('live.cost')}</span>
-      </Button>
+      <div class="flex shrink-0 items-center gap-1.5">
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-11 min-w-[44px] shrink-0 px-2.5 sm:px-3.5"
+          aria-label={t('lb.copy_session_link')}
+          title={t('lb.copy_session_link')}
+          onclick={() => void copySessionLeaderboardLink()}
+        >
+          <Link2 size={16} strokeWidth={1.75} />
+          <span class="hidden sm:inline">{t('lb.copy_session_link')}</span>
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          class="h-11 min-w-[44px] shrink-0 px-2.5 sm:px-3.5"
+          aria-label={t('live.cost')}
+          title={t('live.cost')}
+          onclick={() => app.navigate(`/cost/${encodeURIComponent(snapshot.session.id)}`)}
+        >
+          <Receipt size={16} strokeWidth={1.75} />
+          <span class="hidden sm:inline">{t('live.cost')}</span>
+        </Button>
+      </div>
     </div>
 
     {#if !isPerCourtQueue && snapshot.session.scheduleMode === 'mexicano' && currentRound && currentRound.roundNumber >= 2}

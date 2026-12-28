@@ -7,6 +7,7 @@ export type TopTab = 'live' | 'ranking' | 'players' | 'history' | 'more';
 export type Route =
   | { name: 'live' }
   | { name: 'ranking' }
+  | { name: 'session-leaderboard'; sessionId: string }
   | { name: 'club-leaderboard'; clubId: string }
   | { name: 'players'; subtab?: 'roster' | 'setup' }
   | { name: 'history' }
@@ -23,9 +24,21 @@ export interface ToastItem {
 }
 
 function parsePathname(pathname: string): Route {
-  const clean = pathname.replace(/\/+$/, '') || '/';
+  const pathOnly = pathname.split('?')[0]?.split('#')[0] ?? '/';
+  const clean = pathOnly.replace(/\/+$/, '') || '/';
   if (clean === '/' || clean === '/live') return { name: 'live' };
   if (clean === '/ranking') return { name: 'ranking' };
+  if (clean.startsWith('/leaderboard/session/')) {
+    const raw = clean.slice('/leaderboard/session/'.length);
+    if (raw && !raw.includes('/')) {
+      try {
+        const sessionId = decodeURIComponent(raw);
+        if (sessionId) return { name: 'session-leaderboard', sessionId };
+      } catch {
+        return { name: 'session-leaderboard', sessionId: raw };
+      }
+    }
+  }
   if (clean.startsWith('/leaderboard/')) {
     const raw = clean.slice('/leaderboard/'.length);
     if (raw && !raw.includes('/')) {
@@ -111,7 +124,7 @@ class AppStore {
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) {
+      if (!document.hidden && this.route.name !== 'session-leaderboard') {
         void this.refreshActiveSession(false);
       }
     });

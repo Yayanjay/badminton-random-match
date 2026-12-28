@@ -3,11 +3,11 @@
     AlertTriangle,
     Archive,
     Check,
+    Link2,
     Lock,
     Minus,
     Pencil,
     Plus,
-    Share2,
     Trash2,
     UserPlus,
   } from 'lucide-svelte';
@@ -577,8 +577,8 @@
           items={[
             {
               id: 'share',
-              label: t('lb.share_leaderboard'),
-              icon: Share2,
+              label: t('lb.share_link'),
+              icon: Link2,
               onclick: () => void copySelectedClubLeaderboardLink(),
             },
             {
@@ -601,11 +601,11 @@
           variant="outline"
           size="icon"
           class="h-12 w-12 shrink-0"
-          aria-label={t('lb.copy_link')}
-          title={t('lb.copy_link')}
+          aria-label={t('lb.share_link')}
+          title={t('lb.share_link')}
           onclick={() => void copySelectedClubLeaderboardLink()}
         >
-          <Share2 size={17} strokeWidth={1.75} />
+          <Link2 size={17} strokeWidth={1.75} />
         </Button>
       {:else if app.isHost}
         <Button variant="outline" size="sm" class="h-12 shrink-0" onclick={openCreateClub}>
