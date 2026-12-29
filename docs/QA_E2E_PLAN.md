@@ -354,3 +354,39 @@ Non-blocking notes (optional follow-up polish):
 1. Matches scored manually via `ScoreEntrySheet` (`scoreDetail: null`) show the waiting state on `/scoreboard` & `/umpire` rather than a synthesized final banner (previously noted in `ZAY-80` review).
 2. `allowAmericanoOverride` checkbox label in `UmpirePage.svelte` uses `min-h-[36px]` (recommend bumping to `min-h-[44px]` for strict touch target consistency).
 3. Minor cleanups noted in `ZAY-80` review: clear the 1s local clock interval in `ScoreboardPage.svelte` when ended, add `Escape` handling on the inline Finish dialog in `UmpirePage.svelte`, and clear flash/pop timers on unmount in `BadmintonCourtBoard.svelte`.
+
+---
+
+## Umpire Fullscreen Toggle, Landscape Lock & PWA Orientation QA Plan (`ZAY-84`)
+
+Independently verifies bug fix `ZAY-83` on branch `fix/umpire-fullscreen` (`src/web/lib/fullscreen.ts`, `UmpirePage.svelte`, `ScoreboardPage.svelte`, `vite.config.ts`, `index.html`, EN/ID i18n, and `tests/e2e-umpire-scoreboard.test.ts`).
+
+### N. Acceptance Verification Matrix
+
+| Area | Verification Scope | Method | Status |
+|---|---|---|---|
+| **Backend/DB Purity** | Zero changes under `src/server/` or `migrations/` | `git diff --stat -- src/server migrations` | PASS (empty diff) |
+| **Typecheck & Build** | `npm run typecheck`, `npm run build`, `dist/web/manifest.webmanifest`, `index.html` meta | CLI | PASS (0 errors, 0 warnings; `3.59s`; JS `557.05 kB`; precache `11 entries`, `638.99 KiB`; `"orientation":"any"`; `viewport-fit=cover`, `mobile-web-app-capable="yes"`, `apple-mobile-web-app-status-bar-style="black-translucent"`) |
+| **Full Test Suite** | All 14 test files | `npm test` | PASS (`14/14` files, `121/121` tests in `66.12s`) |
+| **E2E Flake Check** | 2 consecutive runs of `tests/e2e-umpire-scoreboard.test.ts` + `tests/e2e-browser.test.ts` | `npx vitest run` ×2 | PASS (Run 1: `2/2` files, `10/10` tests in `66.11s`; Run 2: `2/2` files, `10/10` tests in `65.86s`; 0 flakes) |
+| **i18n & DOM Hygiene** | EN/ID key parity, `{@html}`, unsafe DOM sinks, emoji UI chrome | Node + grep | PASS (`557/557` keys, `79` `umpire.*`, `12` `scoreboard.*`, 0 missing/empty, 0 `{@html}`, 0 unsafe sinks, 0 emojis) |
+| **Supported Fullscreen API** | `umpire-fullscreen-btn` (`>=44x44px`), `portrait-fullscreen-btn` (`>=44px`), `ScoreboardPage` fullscreen toggle, opportunistic `screen.orientation.lock('landscape')` / `unlock()` | Independent Playwright probe (`scratch/zay84-probe.mjs`) | PASS (`["enter","lock:landscape","exit","unlock"]`) |
+| **Unsupported Fullscreen API (iOS Safari Sim)** | Stub `fullscreenEnabled = false` + remove `requestFullscreen`/`webkitRequestFullscreen`; 0 broken buttons on `/umpire` & `/scoreboard`, `fixed inset-0` fills viewport, `0px` overflow | Independent Playwright probe | PASS |
+| **Responsive & Polish Checks** | `0px` overflow at `360x800`, `375x812`, `812x375` with bottom-bar fullscreen btn; `allowAmericanoOverride` label `>=44px`; `Escape` closes Finish Match dialog; 0 `/api/payment-accounts` calls; 0 unexpected console/page errors | Independent Playwright probe | PASS (`allowAmericanoOverride` label `44px`) |
+
+### O. Final Verification Result (`ZAY-84`, 2026-12-29)
+
+Verdict: **VERDICT: PASS** — **0 blocking defects**, **0 new regressions**.
+
+| Check | Command / Source | Result |
+|---|---|---|
+| Backend/DB diff | `git diff --stat -- src/server migrations` | PASS — empty |
+| Types & Svelte a11y | `npm run typecheck` | PASS — 0 errors, 0 warnings |
+| Production build & manifest | `npm run build` + `dist/web/manifest.webmanifest` | PASS — `"orientation":"any"`, PWA precache `11 entries` (`638.99 KiB`) |
+| Full regression suite | `npm test` | PASS — `14/14` files, `121/121` tests (`66.12s`) |
+| E2E repeatability (Run 1) | `npx vitest run tests/e2e-umpire-scoreboard.test.ts tests/e2e-browser.test.ts` | PASS — `2/2` files, `10/10` tests (`66.11s`; `e2e-umpire-scoreboard` `9583ms`) |
+| E2E repeatability (Run 2) | `npx vitest run tests/e2e-umpire-scoreboard.test.ts tests/e2e-browser.test.ts` | PASS — `2/2` files, `10/10` tests (`65.86s`; `e2e-umpire-scoreboard` `9470ms`) |
+| i18n parity & DOM safety | Node parity script + grep | PASS — `557/557` EN/ID keys, 0 `{@html}`, 0 unsafe sinks, 0 emojis |
+| Independent QA probe | `scratch/zay84-probe.mjs` (outside repo) | PASS — `7/7` checks |
+
+Unchecked on physical hardware: real Android Chrome landscape orientation lock and real iOS Safari/standalone PWA viewport insets.

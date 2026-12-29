@@ -2,6 +2,11 @@
   import { untrack } from 'svelte';
   import { Maximize2, Minimize2, WifiOff, X } from 'lucide-svelte';
   import { api, ApiClientError } from '$lib/api/client';
+  import {
+    isFullscreenSupported,
+    subscribeFullscreenChange,
+    toggleLandscapeFullscreen,
+  } from '$lib/fullscreen';
   import { i18n, t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { cn } from '$lib/utils';
@@ -151,6 +156,7 @@
 
   // Clock tick for timer display & stale reconnection threshold
   $effect(() => {
+    if (isSessionEnded || notAvailable) return;
     const timer = setInterval(() => {
       nowMs = Date.now();
     }, 1000);
@@ -159,40 +165,23 @@
 
   // Orientation & fullscreen capability detection
   $effect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    fullscreenSupported = Boolean(
-      document.fullscreenEnabled && document.documentElement?.requestFullscreen,
-    );
+    if (typeof window === 'undefined') return;
+    fullscreenSupported = isFullscreenSupported();
     const updateOrientation = () => {
       isPortrait = window.innerHeight > window.innerWidth;
     };
-    const updateFullscreen = () => {
-      isFullscreen = Boolean(document.fullscreenElement);
-    };
     updateOrientation();
-    updateFullscreen();
     window.addEventListener('resize', updateOrientation);
     window.addEventListener('orientationchange', updateOrientation);
-    document.addEventListener('fullscreenchange', updateFullscreen);
+    const unsubscribeFullscreen = subscribeFullscreenChange((active) => {
+      isFullscreen = active;
+    });
     return () => {
       window.removeEventListener('resize', updateOrientation);
       window.removeEventListener('orientationchange', updateOrientation);
-      document.removeEventListener('fullscreenchange', updateFullscreen);
+      unsubscribeFullscreen();
     };
   });
-
-  async function toggleFullscreen() {
-    if (typeof document === 'undefined' || !fullscreenSupported) return;
-    try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else {
-        await document.documentElement.requestFullscreen();
-      }
-    } catch {
-      // ignore browser fullscreen denial
-    }
-  }
 </script>
 
 {#if loading}
@@ -380,10 +369,10 @@
         {#if fullscreenSupported}
           <button
             type="button"
-            aria-label={t('scoreboard.fullscreen')}
-            title={t('scoreboard.fullscreen')}
+            aria-label={isFullscreen ? t('scoreboard.exit_fullscreen') : t('scoreboard.fullscreen')}
+            title={isFullscreen ? t('scoreboard.exit_fullscreen') : t('scoreboard.fullscreen')}
             class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-sm text-white/90 transition-colors hover:bg-white/10 hover:text-white"
-            onclick={() => void toggleFullscreen()}
+            onclick={() => void toggleLandscapeFullscreen()}
           >
             {#if isFullscreen}
               <Minimize2 size={18} strokeWidth={1.75} />
