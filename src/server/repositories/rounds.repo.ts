@@ -1,6 +1,9 @@
 import { parseScoringConfigJson } from '../../shared/sports.js';
 import {
   AppError,
+  type BadmintonLiveMatchDto,
+  type BadmintonLiveScoreDetail,
+  type CourtScoreboardPlayerDto,
   type GeneratedMatch,
   type GeneratedRound,
   type MatchDto,
@@ -11,6 +14,8 @@ import {
   type ScheduleMode,
   type ScoringConfig,
   type ScoringMode,
+  type SessionFormat,
+  type SessionStatus,
   type Sport,
   type TournamentScoreDetail,
 } from '../../shared/types.js';
@@ -56,12 +61,40 @@ function parseWarnings(json: string): RoundWarning[] {
   }
 }
 
-function parseScoreDetail(json: string | null | undefined): TournamentScoreDetail | null {
+function parseTournamentScoreDetail(
+  json: string | null | undefined,
+): TournamentScoreDetail | null {
   if (!json) return null;
   try {
     const parsed: unknown = JSON.parse(json);
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).kind !== 'badminton_live'
+    ) {
       return parsed as TournamentScoreDetail;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseBadmintonLiveScoreDetail(
+  json: string | null | undefined,
+): BadmintonLiveScoreDetail | null {
+  if (!json) return null;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).kind === 'badminton_live' &&
+      (parsed as Record<string, unknown>).version === 1
+    ) {
+      return parsed as BadmintonLiveScoreDetail;
     }
     return null;
   } catch {
@@ -72,6 +105,7 @@ function parseScoreDetail(json: string | null | undefined): TournamentScoreDetai
 function mapMatch(row: MatchRow): MatchDto {
   const teamA = row.team_a_p2_id ? [row.team_a_p1_id, row.team_a_p2_id] : [row.team_a_p1_id];
   const teamB = row.team_b_p2_id ? [row.team_b_p1_id, row.team_b_p2_id] : [row.team_b_p1_id];
+  const liveScoreDetail = parseBadmintonLiveScoreDetail(row.score_detail_json);
   return {
     id: row.id,
     roundId: row.round_id,
@@ -80,7 +114,25 @@ function mapMatch(row: MatchRow): MatchDto {
     teamB,
     teamAScore: row.team_a_score !== null ? Number(row.team_a_score) : null,
     teamBScore: row.team_b_score !== null ? Number(row.team_b_score) : null,
-    scoreDetail: parseScoreDetail(row.score_detail_json),
+    scoreDetail: parseTournamentScoreDetail(row.score_detail_json),
+    ...(liveScoreDetail !== null ? { liveScoreDetail } : {}),
+    status: row.status,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapBadmintonLiveMatch(row: MatchRow): BadmintonLiveMatchDto {
+  const teamA = row.team_a_p2_id ? [row.team_a_p1_id, row.team_a_p2_id] : [row.team_a_p1_id];
+  const teamB = row.team_b_p2_id ? [row.team_b_p1_id, row.team_b_p2_id] : [row.team_b_p1_id];
+  return {
+    id: row.id,
+    roundId: row.round_id,
+    courtNumber: Number(row.court_number),
+    teamA,
+    teamB,
+    teamAScore: row.team_a_score !== null ? Number(row.team_a_score) : null,
+    teamBScore: row.team_b_score !== null ? Number(row.team_b_score) : null,
+    scoreDetail: parseBadmintonLiveScoreDetail(row.score_detail_json),
     status: row.status,
     updatedAt: row.updated_at,
   };
@@ -578,5 +630,224 @@ export class RoundsRepository {
       throw new AppError(404, 'NOT_FOUND', 'Match not found.');
     }
     return mapMatch(row);
+  }
+
+  async getCourtScoreboardMatch(
+    sessionId: string,
+    courtNumber: number,
+  ): Promise<{
+    id: string;
+    roundId: string;
+    roundNumber: number;
+    courtNumber: number;
+    status: MatchStatus;
+    teamA: CourtScoreboardPlayerDto[];
+    teamB: CourtScoreboardPlayerDto[];
+    teamAScore: number | null;
+    teamBScore: number | null;
+    rawScoreDetailJson: string | null;
+    scoreDetail: BadmintonLiveScoreDetail | null;
+    updatedAt: string;
+  } | null> {
+    type CourtMatchRow = MatchRow & { round_number: number };
+
+    let row = await this.db.queryOne<CourtMatchRow>(
+      `SELECT
+        m.id, m.round_id, m.court_number,
+        m.team_a_p1_id, m.team_a_p2_id, m.team_b_p1_id, m.team_b_p2_id,
+        m.team_a_score, m.team_b_score, m.score_detail_json, m.status, m.updated_at,
+        r.round_number AS round_number
+      FROM matches m
+      JOIN rounds r ON r.id = m.round_id
+      WHERE r.session_id = ?
+        AND m.court_number = ?
+        AND m.status = 'pending'
+        AND r.status IN ('pending', 'in_progress')
+      ORDER BY r.round_number ASC
+      LIMIT 1`,
+      [sessionId, courtNumber],
+    );
+
+    if (!row) {
+      row = await this.db.queryOne<CourtMatchRow>(
+        `SELECT
+          m.id, m.round_id, m.court_number,
+          m.team_a_p1_id, m.team_a_p2_id, m.team_b_p1_id, m.team_b_p2_id,
+          m.team_a_score, m.team_b_score, m.score_detail_json, m.status, m.updated_at,
+          r.round_number AS round_number
+        FROM matches m
+        JOIN rounds r ON r.id = m.round_id
+        WHERE r.session_id = ?
+          AND m.court_number = ?
+          AND m.status = 'completed'
+        ORDER BY r.round_number DESC
+        LIMIT 1`,
+        [sessionId, courtNumber],
+      );
+    }
+
+    if (!row) return null;
+
+    const teamAIds = row.team_a_p2_id ? [row.team_a_p1_id, row.team_a_p2_id] : [row.team_a_p1_id];
+    const teamBIds = row.team_b_p2_id ? [row.team_b_p1_id, row.team_b_p2_id] : [row.team_b_p1_id];
+    const allIds = [...teamAIds, ...teamBIds];
+    const placeholders = buildPlaceholders(allIds.length);
+    const playerRows = await this.db.query<{ id: string; display_name: string }>(
+      `SELECT id, display_name
+       FROM session_players
+       WHERE session_id = ? AND id IN (${placeholders})`,
+      [sessionId, ...allIds],
+    );
+    const nameMap = new Map<string, string>();
+    for (const p of playerRows) {
+      nameMap.set(p.id, p.display_name);
+    }
+
+    return {
+      id: row.id,
+      roundId: row.round_id,
+      roundNumber: Number(row.round_number),
+      courtNumber: Number(row.court_number),
+      status: row.status,
+      teamA: teamAIds.map((id) => ({ id, displayName: nameMap.get(id) ?? id })),
+      teamB: teamBIds.map((id) => ({ id, displayName: nameMap.get(id) ?? id })),
+      teamAScore: row.team_a_score !== null ? Number(row.team_a_score) : null,
+      teamBScore: row.team_b_score !== null ? Number(row.team_b_score) : null,
+      rawScoreDetailJson: row.score_detail_json,
+      scoreDetail: parseBadmintonLiveScoreDetail(row.score_detail_json),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async getMatchWithLiveContext(matchId: string): Promise<{
+    match: BadmintonLiveMatchDto;
+    roundId: string;
+    roundStatus: RoundStatus;
+    sessionId: string;
+    sessionStatus: SessionStatus;
+    sport: Sport;
+    format: SessionFormat;
+    scheduleMode: ScheduleMode;
+    targetScore: number;
+    umpirePinHash: string | null;
+    umpirePinSalt: string | null;
+    umpirePinVersion: number;
+    siblingMatches: MatchDto[];
+  } | null> {
+    const row = await this.db.queryOne<
+      MatchRow & {
+        round_status: RoundStatus;
+        session_id: string;
+        session_status: SessionStatus;
+        sport: Sport;
+        format: SessionFormat;
+        schedule_mode: 'round_by_round' | 'full_schedule' | 'americano';
+        is_mexicano: number;
+        target_score: number;
+        umpire_pin_hash: string | null;
+        umpire_pin_salt: string | null;
+        umpire_pin_version: number;
+      }
+    >(
+      `SELECT
+        m.id, m.round_id, m.court_number,
+        m.team_a_p1_id, m.team_a_p2_id, m.team_b_p1_id, m.team_b_p2_id,
+        m.team_a_score, m.team_b_score, m.score_detail_json, m.status, m.updated_at,
+        r.status AS round_status,
+        r.session_id AS session_id,
+        s.status AS session_status,
+        s.sport AS sport,
+        s.format AS format,
+        s.schedule_mode AS schedule_mode,
+        s.is_mexicano AS is_mexicano,
+        s.target_score AS target_score,
+        s.umpire_pin_hash AS umpire_pin_hash,
+        s.umpire_pin_salt AS umpire_pin_salt,
+        s.umpire_pin_version AS umpire_pin_version
+      FROM matches m
+      JOIN rounds r ON r.id = m.round_id
+      JOIN sessions s ON s.id = r.session_id
+      WHERE m.id = ?`,
+      [matchId],
+    );
+
+    if (!row) return null;
+
+    const siblings = await this.db.query<MatchRow>(
+      `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
+              team_a_score, team_b_score, score_detail_json, status, updated_at
+       FROM matches
+       WHERE round_id = ?
+       ORDER BY court_number ASC`,
+      [row.round_id],
+    );
+
+    const scheduleMode: ScheduleMode =
+      row.schedule_mode === 'americano' && Number(row.is_mexicano ?? 0) === 1
+        ? 'mexicano'
+        : row.schedule_mode;
+
+    return {
+      match: mapBadmintonLiveMatch(row),
+      roundId: row.round_id,
+      roundStatus: row.round_status,
+      sessionId: row.session_id,
+      sessionStatus: row.session_status,
+      sport: row.sport ?? 'badminton',
+      format: row.format,
+      scheduleMode,
+      targetScore: Number(row.target_score),
+      umpirePinHash: row.umpire_pin_hash ?? null,
+      umpirePinSalt: row.umpire_pin_salt ?? null,
+      umpirePinVersion: Number(row.umpire_pin_version ?? 0),
+      siblingMatches: siblings.map(mapMatch),
+    };
+  }
+
+  async saveLiveMatchScore(params: {
+    matchId: string;
+    roundId: string;
+    sessionId: string;
+    teamAScore: number;
+    teamBScore: number;
+    matchStatus: MatchStatus;
+    scoreDetailJson: string;
+    newRoundStatus: RoundStatus;
+    now: string;
+  }): Promise<BadmintonLiveMatchDto> {
+    await this.db.batch([
+      {
+        sql: `UPDATE matches
+              SET team_a_score = ?, team_b_score = ?, score_detail_json = ?, status = ?, updated_at = ?
+              WHERE id = ?`,
+        params: [
+          params.teamAScore,
+          params.teamBScore,
+          params.scoreDetailJson,
+          params.matchStatus,
+          params.now,
+          params.matchId,
+        ],
+      },
+      {
+        sql: `UPDATE rounds SET status = ?, updated_at = ? WHERE id = ?`,
+        params: [params.newRoundStatus, params.now, params.roundId],
+      },
+      {
+        sql: `UPDATE sessions SET updated_at = ? WHERE id = ?`,
+        params: [params.now, params.sessionId],
+      },
+    ]);
+
+    const row = await this.db.queryOne<MatchRow>(
+      `SELECT id, round_id, court_number, team_a_p1_id, team_a_p2_id, team_b_p1_id, team_b_p2_id,
+              team_a_score, team_b_score, score_detail_json, status, updated_at
+       FROM matches WHERE id = ?`,
+      [params.matchId],
+    );
+    if (!row) {
+      throw new AppError(404, 'NOT_FOUND', 'Match not found.');
+    }
+    return mapBadmintonLiveMatch(row);
   }
 }

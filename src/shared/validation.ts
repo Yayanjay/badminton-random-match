@@ -1,4 +1,9 @@
 import {
+  MAX_BADMINTON_LIVE_JSON_BYTES,
+  validateBadmintonLiveScoreDetail,
+  type BadmintonLiveMatchValidationContext,
+} from './scoring/badminton-live.js';
+import {
   MAX_SCORE_DETAIL_BYTES,
   parseQuickSetScores,
   validateTournamentScoreDetail,
@@ -35,8 +40,10 @@ import {
   type CreatePlayerInput,
   type CreateSessionInput,
   type ExpenseSummaryDto,
+  type FinishLiveMatchInput,
   type Gender,
   type GenderRule,
+  type LiveScorePatchInput,
   type MatchStatus,
   type PadelTournamentConfig,
   type PaymentAccountType,
@@ -50,10 +57,12 @@ import {
   type SessionPlayerStatus,
   type SessionStatus,
   type SetSessionPaymentAccountsInput,
+  type SetUmpirePinInput,
   type ShuttlecockMode,
   type Sport,
   type SwapPlayersInput,
   type TournamentScoreDetail,
+  type UmpireUnlockInput,
   type UpdateClubInput,
   type UpdateExpenseParticipantInput,
   type UpdatePaymentAccountInput,
@@ -625,6 +634,161 @@ export function validateTournamentScorePatch(
   }
 }
 
+// --- Umpire PIN & Badminton Live Scoring ---
+
+const UMPIRE_PIN_RE = /^\d{4,6}$/;
+const SET_UMPIRE_PIN_ALLOWED_KEYS = new Set<string>(['enabled', 'pin']);
+const UMPIRE_UNLOCK_ALLOWED_KEYS = new Set<string>(['pin', 'courtNumber']);
+const LIVE_SCORE_PATCH_ALLOWED_KEYS = new Set<string>(['detail', 'expectedRevision']);
+const FINISH_LIVE_ALLOWED_KEYS = new Set<string>(['detail', 'allowAmericanoOverride']);
+
+function assertPlainObjectWithAllowedKeys(
+  body: unknown,
+  allowedKeys: ReadonlySet<string>,
+  contextName: string,
+): Record<string, unknown> {
+  if (!isPlainObject(body)) {
+    failValidation(`${contextName} must be a plain JSON object.`);
+  }
+  if (hasForbiddenProtoKey(body)) {
+    failValidation(`${contextName} contains forbidden property name.`);
+  }
+  for (const key of Object.getOwnPropertyNames(body)) {
+    if (!allowedKeys.has(key)) {
+      failValidation(`Unknown key "${key}" in ${contextName}.`, { field: key });
+    }
+  }
+  return body;
+}
+
+export function validateCourtNumberParam(raw: string, maxCourt = 6): number {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+    failValidation(`courtNumber must be an integer between 1 and ${maxCourt}.`, {
+      field: 'courtNumber',
+    });
+  }
+  const courtNumber = Number(raw);
+  if (!Number.isInteger(courtNumber) || courtNumber < 1 || courtNumber > maxCourt) {
+    failValidation(`courtNumber must be an integer between 1 and ${maxCourt}.`, {
+      field: 'courtNumber',
+    });
+  }
+  return courtNumber;
+}
+
+export function validateSetUmpirePin(body: unknown): SetUmpirePinInput {
+  const obj = assertPlainObjectWithAllowedKeys(
+    body,
+    SET_UMPIRE_PIN_ALLOWED_KEYS,
+    'umpire PIN payload',
+  );
+
+  if (typeof obj.enabled !== 'boolean') {
+    failValidation('enabled must be a boolean.', { field: 'enabled' });
+  }
+
+  if (!obj.enabled) {
+    if (obj.pin !== undefined) {
+      failValidation('pin must not be provided when disabling umpire PIN.', { field: 'pin' });
+    }
+    return { enabled: false };
+  }
+
+  if (obj.pin !== undefined) {
+    if (typeof obj.pin !== 'string' || !UMPIRE_PIN_RE.test(obj.pin)) {
+      failValidation('pin must be 4 to 6 numeric digits.', { field: 'pin' });
+    }
+    return { enabled: true, pin: obj.pin };
+  }
+
+  return { enabled: true };
+}
+
+export function validateUmpireUnlock(body: unknown): UmpireUnlockInput {
+  const obj = assertPlainObjectWithAllowedKeys(
+    body,
+    UMPIRE_UNLOCK_ALLOWED_KEYS,
+    'umpire unlock payload',
+  );
+
+  if (typeof obj.pin !== 'string' || !UMPIRE_PIN_RE.test(obj.pin)) {
+    failValidation('pin must be 4 to 6 numeric digits.', { field: 'pin' });
+  }
+
+  if (!isIntInRange(obj.courtNumber, 1, 6)) {
+    failValidation('courtNumber must be an integer between 1 and 6.', {
+      field: 'courtNumber',
+    });
+  }
+
+  return {
+    pin: obj.pin,
+    courtNumber: obj.courtNumber,
+  };
+}
+
+export function validateLiveScorePatch(
+  body: unknown,
+  matchContext: BadmintonLiveMatchValidationContext,
+): LiveScorePatchInput {
+  const obj = assertPlainObjectWithAllowedKeys(
+    body,
+    LIVE_SCORE_PATCH_ALLOWED_KEYS,
+    'live score payload',
+  );
+
+  if (obj.detail === undefined) {
+    failValidation('detail is required.', { field: 'detail' });
+  }
+
+  const detail = validateBadmintonLiveScoreDetail(obj.detail, matchContext);
+
+  let expectedRevision: number | undefined;
+  if (obj.expectedRevision !== undefined) {
+    if (
+      typeof obj.expectedRevision !== 'number' ||
+      !Number.isSafeInteger(obj.expectedRevision) ||
+      obj.expectedRevision < 0
+    ) {
+      failValidation('expectedRevision must be a non-negative integer.', {
+        field: 'expectedRevision',
+      });
+    }
+    expectedRevision = obj.expectedRevision;
+  }
+
+  return expectedRevision !== undefined ? { detail, expectedRevision } : { detail };
+}
+
+export function validateFinishLiveMatch(
+  body: unknown,
+  matchContext: BadmintonLiveMatchValidationContext,
+): FinishLiveMatchInput {
+  const obj = assertPlainObjectWithAllowedKeys(
+    body,
+    FINISH_LIVE_ALLOWED_KEYS,
+    'finish live match payload',
+  );
+
+  if (obj.detail === undefined) {
+    failValidation('detail is required.', { field: 'detail' });
+  }
+
+  const detail = validateBadmintonLiveScoreDetail(obj.detail, matchContext);
+
+  let allowAmericanoOverride = false;
+  if (obj.allowAmericanoOverride !== undefined) {
+    if (typeof obj.allowAmericanoOverride !== 'boolean') {
+      failValidation('allowAmericanoOverride must be a boolean.', {
+        field: 'allowAmericanoOverride',
+      });
+    }
+    allowAmericanoOverride = obj.allowAmericanoOverride;
+  }
+
+  return { detail, allowAmericanoOverride };
+}
+
 // --- Expenses & Deterministic Cost Splitting ---
 
 export function validateUpsertExpense(body: unknown): UpsertExpenseInput {
@@ -1066,7 +1230,7 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
   const sessionIds = new Set<string>();
   const sessionScoringMeta = new Map<
     string,
-    { scoringMode: ScoringMode; scoringConfig: ScoringConfig }
+    { format: SessionFormat; scoringMode: ScoringMode; scoringConfig: ScoringConfig }
   >();
   const sessions: BackupSessionRow[] = (raw.data.sessions as unknown[]).map((r, i) => {
     const ctx = `data.sessions[${i}]`;
@@ -1148,7 +1312,7 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       failBackup(err instanceof Error ? err.message : `${ctx}.scoring_config_json is invalid.`);
     }
 
-    sessionScoringMeta.set(id, { scoringMode: scoring_mode, scoringConfig });
+    sessionScoringMeta.set(id, { format, scoringMode: scoring_mode, scoringConfig });
 
     return {
       id,
@@ -1298,15 +1462,20 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
       if (typeof r.score_detail_json !== 'string') {
         failBackup(`${ctx}.score_detail_json must be a string or null.`);
       }
-      if (utf8ByteLength(r.score_detail_json) > MAX_SCORE_DETAIL_BYTES) {
+      const maxDetailBytes = Math.max(MAX_SCORE_DETAIL_BYTES, MAX_BADMINTON_LIVE_JSON_BYTES);
+      if (utf8ByteLength(r.score_detail_json) > maxDetailBytes) {
         failBackup(
-          `${ctx}.score_detail_json exceeds maximum size of ${MAX_SCORE_DETAIL_BYTES} bytes.`,
+          `${ctx}.score_detail_json exceeds maximum size of ${maxDetailBytes} bytes.`,
         );
       }
       const parentMeta = roundSessionId ? sessionScoringMeta.get(roundSessionId) : undefined;
-      if (!parentMeta || parentMeta.scoringMode !== 'padel_tournament') {
+      if (
+        !parentMeta ||
+        (parentMeta.scoringMode !== 'padel_tournament' &&
+          parentMeta.scoringMode !== 'badminton_rally')
+      ) {
         failBackup(
-          `${ctx}.score_detail_json is only valid when parent session uses padel_tournament scoring.`,
+          `${ctx}.score_detail_json is only valid when parent session uses padel_tournament or badminton_rally scoring.`,
         );
       }
       let parsedDetail: unknown;
@@ -1316,11 +1485,22 @@ export function validateBackupEnvelope(raw: unknown): BackupEnvelopeV1 {
         failBackup(`${ctx}.score_detail_json must be valid JSON.`);
       }
       try {
-        const canonical = validateTournamentScoreDetail(
-          parsedDetail,
-          parentMeta.scoringConfig as PadelTournamentConfig,
-        );
-        score_detail_json = JSON.stringify(canonical);
+        if (parentMeta.scoringMode === 'padel_tournament') {
+          const canonical = validateTournamentScoreDetail(
+            parsedDetail,
+            parentMeta.scoringConfig as PadelTournamentConfig,
+          );
+          score_detail_json = JSON.stringify(canonical);
+        } else {
+          const teamAIds = team_a_p2_id ? [team_a_p1_id, team_a_p2_id] : [team_a_p1_id];
+          const teamBIds = team_b_p2_id ? [team_b_p1_id, team_b_p2_id] : [team_b_p1_id];
+          const canonical = validateBadmintonLiveScoreDetail(parsedDetail, {
+            format: parentMeta.format,
+            teamA: teamAIds,
+            teamB: teamBIds,
+          });
+          score_detail_json = JSON.stringify(canonical);
+        }
       } catch (err) {
         failBackup(
           err instanceof Error ? err.message : `${ctx}.score_detail_json is invalid.`,

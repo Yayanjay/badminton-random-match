@@ -233,6 +233,7 @@ describe('DbAdapter Parity & SQLite WAL Persistence', () => {
       '0002_per_court_queue.sql',
       '0003_payment_accounts.sql',
       '0004_multi_sport_padel.sql',
+      '0005_umpire_scoreboard.sql',
     ]);
 
     const secondRun = await runMigrations(db1);

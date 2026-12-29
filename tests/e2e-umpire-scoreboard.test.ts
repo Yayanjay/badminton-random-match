@@ -1,0 +1,582 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { SessionSnapshotDto } from '../src/shared/types.js';
+
+const CHROME_PATH = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
+
+function launchChromium(): Promise<Browser> {
+  const executablePath = fs.existsSync(CHROME_PATH) ? CHROME_PATH : undefined;
+  return chromium.launch({
+    ...(executablePath ? { executablePath } : {}),
+    headless: true,
+    args: ['--no-sandbox'],
+  });
+}
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('Failed to get free port')));
+        return;
+      }
+      const { port } = addr;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+async function startCompiledServer(opts: {
+  port: number;
+  dbPath: string;
+  hostPin: string;
+}): Promise<ChildProcess> {
+  const proc = spawn('node', ['dist/server/entry-node.js'], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      PORT: String(opts.port),
+      HOST: '127.0.0.1',
+      DB_PATH: opts.dbPath,
+      HOST_PIN: opts.hostPin,
+      SESSION_SECRET: 'e2e-umpire-scoreboard-secret-32chars',
+      TRUST_PROXY: 'false',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${opts.port}`;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`Server exited early with code ${proc.exitCode}`);
+    }
+    try {
+      const res = await fetch(`${baseUrl}/api/health`);
+      if (res.ok) return proc;
+    } catch {
+      // wait for server boot
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  proc.kill('SIGTERM');
+  throw new Error('Timed out waiting for compiled server /api/health');
+}
+
+async function stopServer(proc: ChildProcess | null) {
+  if (!proc || proc.exitCode !== null) return;
+  proc.kill('SIGTERM');
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      resolve();
+    }, 3000);
+    proc.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function enterUmpirePin(page: Page, pin: string) {
+  for (const ch of pin) {
+    await page.getByTestId(`pin-key-${ch}`).click();
+  }
+  await page.getByTestId('umpire-unlock-submit').click();
+}
+
+async function checkNoHorizontalOverflow(page: Page) {
+  const dims = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(dims.scrollWidth).toBeLessThanOrEqual(dims.clientWidth);
+}
+
+describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (ZAY-80)', () => {
+  let browser: Browser;
+  let serverProc: ChildProcess | null = null;
+  let tmpDir: string;
+  let baseUrl: string;
+
+  let hostCtx: BrowserContext;
+  let umpire1Ctx: BrowserContext;
+  let umpire2Ctx: BrowserContext;
+  let publicCtx: BrowserContext;
+
+  let hostPage: Page;
+  let umpire1Page: Page;
+  let umpire2Page: Page;
+  let publicPage: Page;
+
+  const pageErrors: string[] = [];
+  const umpirePaymentRequests: string[] = [];
+  const publicPaymentRequests: string[] = [];
+  const publicActiveSessionRequests: string[] = [];
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'brm-e2e-umpire-'));
+    const port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    serverProc = await startCompiledServer({
+      port,
+      dbPath: path.join(tmpDir, 'umpire-e2e.sqlite'),
+      hostPin: '246810',
+    });
+
+    browser = await launchChromium();
+
+    hostCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+    umpire1Ctx = await browser.newContext({
+      viewport: { width: 844, height: 390 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+    umpire2Ctx = await browser.newContext({
+      viewport: { width: 844, height: 390 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+    publicCtx = await browser.newContext({
+      viewport: { width: 844, height: 390 },
+      hasTouch: true,
+      locale: 'en-US',
+    });
+
+    hostPage = await hostCtx.newPage();
+    umpire1Page = await umpire1Ctx.newPage();
+    umpire2Page = await umpire2Ctx.newPage();
+    publicPage = await publicCtx.newPage();
+
+    for (const [label, p] of [
+      ['host', hostPage],
+      ['umpire1', umpire1Page],
+      ['umpire2', umpire2Page],
+      ['public', publicPage],
+    ] as const) {
+      p.on('pageerror', (err) => pageErrors.push(`${label} pageerror: ${err.message}`));
+    }
+
+    umpire1Page.on('request', (req) => {
+      if (req.url().includes('/api/payment-accounts')) {
+        umpirePaymentRequests.push(req.url());
+      }
+    });
+    publicPage.on('request', (req) => {
+      if (req.url().includes('/api/payment-accounts')) {
+        publicPaymentRequests.push(req.url());
+      }
+      if (req.url().includes('/api/sessions/active')) {
+        publicActiveSessionRequests.push(req.url());
+      }
+    });
+  }, 30_000);
+
+  afterAll(async () => {
+    await hostCtx?.close().catch(() => {});
+    await umpire1Ctx?.close().catch(() => {});
+    await umpire2Ctx?.close().catch(() => {});
+    await publicCtx?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await stopServer(serverProc);
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('verifies 100% EN/ID i18n parity for all umpire.* and scoreboard.* keys', () => {
+    const enDict = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src/web/lib/i18n/en.json'), 'utf8'),
+    ) as Record<string, string>;
+    const idDict = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src/web/lib/i18n/id.json'), 'utf8'),
+    ) as Record<string, string>;
+
+    const enKeys = Object.keys(enDict).sort();
+    const idKeys = Object.keys(idDict).sort();
+    expect(idKeys).toEqual(enKeys);
+
+    const requiredKeys = [
+      'umpire.host_btn',
+      'umpire.sheet_title',
+      'umpire.sheet_desc',
+      'umpire.custom_pin_label',
+      'umpire.custom_pin_placeholder',
+      'umpire.enable',
+      'umpire.enabled_toast',
+      'umpire.pin_label',
+      'umpire.pin_active',
+      'umpire.pin_shown_once',
+      'umpire.pin_hidden_note',
+      'umpire.copy_pin',
+      'umpire.pin_copied',
+      'umpire.new_pin',
+      'umpire.new_pin_confirm',
+      'umpire.new_pin_desc',
+      'umpire.disable',
+      'umpire.disable_confirm',
+      'umpire.disable_desc',
+      'umpire.disabled_toast',
+      'umpire.court_links_title',
+      'umpire.copy_umpire_link',
+      'umpire.copy_scoreboard_link',
+      'umpire.umpire_link_copied',
+      'umpire.scoreboard_link_copied',
+      'umpire.unlock_title',
+      'umpire.select_court',
+      'umpire.unlock_cta',
+      'umpire.unlocked_toast',
+      'umpire.open_scoreboard',
+      'umpire.err_invalid_pin',
+      'umpire.err_rate_limited',
+      'umpire.err_disabled',
+      'umpire.err_session_ended',
+      'umpire.err_not_available',
+      'umpire.view_leaderboard',
+      'umpire.target_to',
+      'umpire.target_total',
+      'umpire.serving',
+      'umpire.add_point_for',
+      'umpire.swap_partners',
+      'umpire.swap_sides',
+      'umpire.switch_server',
+      'umpire.timer_start',
+      'umpire.timer_pause',
+      'umpire.rally_history',
+      'umpire.rally_empty',
+      'umpire.rally_item',
+      'umpire.undo',
+      'umpire.finish',
+      'umpire.finish_title',
+      'umpire.finish_desc',
+      'umpire.finish_confirm',
+      'umpire.keep_playing',
+      'umpire.match_finished_toast',
+      'umpire.menu_title',
+      'umpire.switch_court',
+      'umpire.lock_umpire',
+      'umpire.locked_toast',
+      'umpire.syncing',
+      'umpire.offline_retrying',
+      'umpire.conflict_synced',
+      'umpire.rotate_title',
+      'umpire.rotate_desc',
+      'umpire.continue_portrait',
+      'scoreboard.live',
+      'scoreboard.final',
+      'scoreboard.winner_banner',
+      'scoreboard.waiting_next',
+      'scoreboard.waiting_title',
+      'scoreboard.waiting_desc',
+      'scoreboard.session_ended',
+      'scoreboard.reconnecting',
+      'scoreboard.fullscreen',
+      'scoreboard.portrait_tip',
+    ];
+
+    for (const key of requiredKeys) {
+      expect(enDict[key], `Missing EN key: ${key}`).toBeTruthy();
+      expect(idDict[key], `Missing ID key: ${key}`).toBeTruthy();
+    }
+  });
+
+  it('runs end-to-end multi-court Host PIN setup, Umpire scoring, cross-court 403, public scoreboard polling, and portrait overflow checks', async () => {
+    // 1. Host unlocks & creates a 2-court Badminton Doubles session via API in hostCtx
+    await hostPage.goto(baseUrl, { waitUntil: 'networkidle' });
+
+    const sessionData = await hostPage.evaluate(async () => {
+      const unlockRes = await fetch('/api/auth/unlock', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: '246810' }),
+      });
+      if (!unlockRes.ok) throw new Error('Host unlock failed');
+
+      const createRes = await fetch('/api/sessions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Dpro Multi-Court E2E',
+          sport: 'badminton',
+          format: 'doubles',
+          scheduleMode: 'round_by_round',
+          courtCount: 2,
+          targetScore: 21,
+          players: [
+            { displayName: 'Andi' },
+            { displayName: 'Budi' },
+            { displayName: 'Citra' },
+            { displayName: 'Dina' },
+            { displayName: 'Eko' },
+            { displayName: 'Fajar' },
+            { displayName: 'Gita' },
+            { displayName: 'Hadi' },
+          ],
+          generateFirstRound: true,
+        }),
+      });
+      if (!createRes.ok) throw new Error('Session creation failed');
+      return (await createRes.json()) as SessionSnapshotDto;
+    });
+
+    const sessionId = sessionData.session.id;
+    const court1Match = sessionData.rounds[0].matches.find((m) => m.courtNumber === 1)!;
+    const court2Match = sessionData.rounds[0].matches.find((m) => m.courtNumber === 2)!;
+    expect(court1Match).toBeTruthy();
+    expect(court2Match).toBeTruthy();
+
+    // Reload LivePage as Host and open UmpireControlSheet
+    await hostPage.reload({ waitUntil: 'networkidle' });
+    await hostPage.getByTestId('host-umpire-btn').waitFor({ state: 'visible', timeout: 5000 });
+    await hostPage.getByTestId('host-umpire-btn').click();
+
+    await hostPage.getByRole('button', { name: 'Enable umpire mode' }).click();
+    await hostPage.getByTestId('umpire-fresh-pin').waitFor({ state: 'visible', timeout: 5000 });
+    const generatedPin = (await hostPage.getByTestId('umpire-fresh-pin').innerText()).trim();
+    expect(generatedPin).toMatch(/^\d{4}$/);
+
+    // Verify PIN is NOT stored in localStorage or sessionStorage
+    const storedPinLeak = await hostPage.evaluate((pin) => {
+      const ls = JSON.stringify(window.localStorage);
+      const ss = JSON.stringify(window.sessionStorage);
+      return ls.includes(pin) || ss.includes(pin);
+    }, generatedPin);
+    expect(storedPinLeak).toBe(false);
+
+    // Verify Copy PIN + per-court Umpire/Scoreboard link buttons exist
+    await hostPage.getByRole('button', { name: 'Copy PIN' }).waitFor({ state: 'visible' });
+    await hostPage.getByTestId('copy-umpire-link-1').waitFor({ state: 'visible' });
+    await hostPage.getByTestId('copy-scoreboard-link-1').waitFor({ state: 'visible' });
+    await hostPage.getByTestId('copy-umpire-link-2').waitFor({ state: 'visible' });
+    await hostPage.getByTestId('copy-scoreboard-link-2').waitFor({ state: 'visible' });
+
+    // Close sheet and verify active dot on LivePage, then reload to confirm PIN masks after reload
+    await hostPage.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+    await hostPage.getByTestId('umpire-active-dot').waitFor({ state: 'visible' });
+
+    await hostPage.reload({ waitUntil: 'networkidle' });
+    await hostPage.getByTestId('host-umpire-btn').click();
+    await hostPage.getByTestId('umpire-masked-pin').waitFor({ state: 'visible' });
+    expect(await hostPage.getByRole('button', { name: 'Copy PIN' }).count()).toBe(0);
+
+    // 2. Umpire Court 1 unlocks via PIN on /umpire/:sid/court/1 (landscape 844x390)
+    await umpire1Page.goto(`${baseUrl}/umpire/${sessionId}/court/1`, {
+      waitUntil: 'networkidle',
+    });
+
+    // Wrong PIN first -> user-friendly error with zero HTTP status code leakage
+    const wrongPin = generatedPin === '0000' ? '9999' : '0000';
+    await enterUmpirePin(umpire1Page, wrongPin);
+    await umpire1Page.getByText('Wrong umpire PIN. Try again.').waitFor({ state: 'visible' });
+    expect(await umpire1Page.locator('body').innerText()).not.toContain('401');
+
+    // Valid PIN unlock
+    await enterUmpirePin(umpire1Page, generatedPin);
+    await umpire1Page.getByTestId('court-half-left').waitFor({ state: 'visible', timeout: 5000 });
+    await checkNoHorizontalOverflow(umpire1Page);
+
+    // Initial 0-0 BWF diagonal service boxes:
+    // Left Half (Team A): Bottom-Left = right box (even), holding initial server shuttlecock
+    // Right Half (Team B): Top-Right = right box (even), holding diagonal receiver dot
+    expect(await umpire1Page.getByTestId('score-left').innerText()).toBe('00');
+    expect(await umpire1Page.getByTestId('score-right').innerText()).toBe('00');
+    expect(await umpire1Page.getByTestId('court-half-left').getAttribute('data-team')).toBe('A');
+    expect(
+      await umpire1Page.getByTestId('box-left-bottom').locator('[data-serving="true"]').count(),
+    ).toBe(1);
+    expect(
+      await umpire1Page.getByTestId('box-right-top').locator('[data-receiving="true"]').count(),
+    ).toBe(1);
+    const initialServerId = await umpire1Page
+      .getByTestId('box-left-bottom')
+      .locator('[data-serving="true"]')
+      .getAttribute('data-player-id');
+    expect(initialServerId).toBeTruthy();
+
+    // Tap Left Half (+1 Team A -> 01-00): Team A server moves to Top-Left (left box, odd score 1)
+    await umpire1Page.getByTestId('tap-half-left').click();
+    await umpire1Page.waitForFunction(
+      () => document.querySelector('[data-testid="score-left"]')?.textContent?.trim() === '01',
+    );
+    expect(
+      await umpire1Page.getByTestId('box-left-top').locator('[data-serving="true"]').getAttribute('data-player-id'),
+    ).toBe(initialServerId);
+    expect(
+      await umpire1Page.getByTestId('box-right-bottom').locator('[data-receiving="true"]').count(),
+    ).toBe(1);
+
+    // Wait >200ms (anti-double-tap guard) then tap Right Half (+1 Team B -> 01-01 side-out)
+    await umpire1Page.waitForTimeout(220);
+    await umpire1Page.getByTestId('tap-half-right').click();
+    await umpire1Page.waitForFunction(
+      () => document.querySelector('[data-testid="score-right"]')?.textContent?.trim() === '01',
+    );
+    // Team B serves from Bottom-Right (odd score 1)
+    expect(
+      await umpire1Page.getByTestId('box-right-bottom').locator('[data-serving="true"]').count(),
+    ).toBe(1);
+
+    // Undo rolls back to 01-00 and restores Team A serving in Top-Left
+    await umpire1Page.getByTestId('umpire-undo-btn').click();
+    await umpire1Page.waitForFunction(
+      () => document.querySelector('[data-testid="score-right"]')?.textContent?.trim() === '00',
+    );
+    expect(
+      await umpire1Page.getByTestId('box-left-top').locator('[data-serving="true"]').getAttribute('data-player-id'),
+    ).toBe(initialServerId);
+
+    // Swap Sides swaps Cobalt/Teal halves (Team B left 00, Team A right 01)
+    await umpire1Page.getByTestId('swap-sides-btn').click();
+    await umpire1Page.waitForFunction(
+      () => document.querySelector('[data-testid="court-half-left"]')?.getAttribute('data-team') === 'B',
+    );
+    expect(await umpire1Page.getByTestId('score-left').innerText()).toBe('00');
+    expect(await umpire1Page.getByTestId('score-right').innerText()).toBe('01');
+    // Team A is now on Right Half, odd score 1 -> Bottom-Right box serves
+    expect(
+      await umpire1Page.getByTestId('box-right-bottom').locator('[data-serving="true"]').getAttribute('data-player-id'),
+    ).toBe(initialServerId);
+
+    // Swap Sides back so Team A is on Left again
+    await umpire1Page.getByTestId('swap-sides-btn').click();
+    await umpire1Page.waitForFunction(
+      () => document.querySelector('[data-testid="court-half-left"]')?.getAttribute('data-team') === 'A',
+    );
+
+    // 3. Cross-court isolation: Umpire Court 1 attempting PATCH on Court 2 match gets 403
+    const crossCourtStatus = await umpire1Page.evaluate(
+      async ({ matchId, teamA, teamB }) => {
+        const res = await fetch(`/api/matches/${encodeURIComponent(matchId)}/live-score`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            detail: {
+              version: 1,
+              kind: 'badminton_live',
+              initialTeamA: teamA,
+              initialTeamB: teamB,
+              initialServerTeam: 'A',
+              sidesSwapped: false,
+              rallyHistory: ['A'],
+              startedAtMs: null,
+              endedAtMs: null,
+              revision: 0,
+            },
+          }),
+        });
+        return res.status;
+      },
+      {
+        matchId: court2Match.id,
+        teamA: court2Match.teamA,
+        teamB: court2Match.teamB,
+      },
+    );
+    expect(crossCourtStatus).toBe(403);
+
+    // 4. Umpire Court 2 unlocks independently and scores concurrently without interfering with Court 1
+    await umpire2Page.goto(`${baseUrl}/umpire/${sessionId}/court/2`, {
+      waitUntil: 'networkidle',
+    });
+    await enterUmpirePin(umpire2Page, generatedPin);
+    await umpire2Page.getByTestId('court-half-left').waitFor({ state: 'visible', timeout: 5000 });
+
+    await umpire2Page.getByTestId('tap-half-right').click();
+    await umpire2Page.waitForTimeout(220);
+    await umpire2Page.getByTestId('tap-half-right').click();
+    await umpire2Page.waitForFunction(
+      () => document.querySelector('[data-testid="score-right"]')?.textContent?.trim() === '02',
+    );
+    expect(await umpire2Page.getByTestId('score-left').innerText()).toBe('00');
+    // Court 1 remains completely untouched at 01-00
+    expect(await umpire1Page.getByTestId('score-left').innerText()).toBe('01');
+    expect(await umpire1Page.getByTestId('score-right').innerText()).toBe('00');
+
+    // 5. Public Scoreboard /scoreboard/:sid/court/1 (zero PIN, zero edit buttons, live polling)
+    await publicPage.goto(`${baseUrl}/scoreboard/${sessionId}/court/1`, {
+      waitUntil: 'networkidle',
+    });
+    await publicPage.getByTestId('scoreboard-live-badge').waitFor({ state: 'visible', timeout: 5000 });
+    expect(await publicPage.getByTestId('score-left').innerText()).toBe('01');
+    expect(await publicPage.getByTestId('score-right').innerText()).toBe('00');
+
+    // Verify ZERO edit controls in public scoreboard DOM
+    for (const testId of [
+      'tap-half-left',
+      'tap-half-right',
+      'swap-sides-btn',
+      'swap-partners-left',
+      'swap-partners-right',
+      'switch-initial-server',
+      'umpire-undo-btn',
+      'umpire-finish-btn',
+    ]) {
+      expect(await publicPage.getByTestId(testId).count(), `Unexpected control: ${testId}`).toBe(0);
+    }
+
+    // Umpire Court 1 taps another point -> 02-00 -> Public Scoreboard live-syncs via polling
+    await umpire1Page.waitForTimeout(220);
+    await umpire1Page.getByTestId('tap-half-left').click();
+    await umpire1Page.waitForFunction(
+      () => document.querySelector('[data-testid="score-left"]')?.textContent?.trim() === '02',
+    );
+    await publicPage.waitForFunction(
+      () => document.querySelector('[data-testid="score-left"]')?.textContent?.trim() === '02',
+      { timeout: 6000 },
+    );
+
+    // Umpire Court 1 Finishes match -> transitions to completed/waiting & Public Scoreboard shows Final banner
+    await umpire1Page.getByTestId('umpire-finish-btn').click();
+    await umpire1Page.getByTestId('confirm-finish-btn').click();
+    await umpire1Page.getByText('Waiting for next match on Court 1…').waitFor({
+      state: 'visible',
+      timeout: 5000,
+    });
+    await publicPage.getByTestId('scoreboard-final-banner').waitFor({
+      state: 'visible',
+      timeout: 6000,
+    });
+
+    // 6. Portrait viewport 360x640 & 375x667 checks (Rotate prompt + Continue in portrait + 0px overflow)
+    await umpire2Page.setViewportSize({ width: 360, height: 640 });
+    await umpire2Page.getByTestId('portrait-rotate-overlay').waitFor({ state: 'visible' });
+    await checkNoHorizontalOverflow(umpire2Page);
+
+    await umpire2Page.getByTestId('continue-portrait-btn').click();
+    await umpire2Page.getByTestId('portrait-rotate-overlay').waitFor({ state: 'hidden' });
+    await checkNoHorizontalOverflow(umpire2Page);
+
+    await umpire2Page.setViewportSize({ width: 375, height: 667 });
+    await checkNoHorizontalOverflow(umpire2Page);
+
+    // Public Scoreboard on Court 2 (still live) in portrait 360x640 & 375x667 -> no blocking wall, 0px overflow
+    await publicPage.setViewportSize({ width: 360, height: 640 });
+    await publicPage.goto(`${baseUrl}/scoreboard/${sessionId}/court/2`, {
+      waitUntil: 'networkidle',
+    });
+    await publicPage.getByTestId('scoreboard-live-badge').waitFor({ state: 'visible', timeout: 5000 });
+    expect(await publicPage.getByTestId('portrait-rotate-overlay').count()).toBe(0);
+    await checkNoHorizontalOverflow(publicPage);
+
+    await publicPage.setViewportSize({ width: 375, height: 667 });
+    await checkNoHorizontalOverflow(publicPage);
+
+    // Security & network hygiene checks
+    expect(umpirePaymentRequests).toEqual([]);
+    expect(publicPaymentRequests).toEqual([]);
+    expect(publicActiveSessionRequests).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
+});

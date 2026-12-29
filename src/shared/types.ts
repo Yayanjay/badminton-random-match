@@ -75,13 +75,63 @@ export interface QuickSetInput {
   isSuperTiebreak?: boolean;
 }
 
+// --- Badminton Live Scoring & Scoreboard ---
+
+export type BadmintonTeamSide = 'A' | 'B';
+export type BadmintonServiceCourt = 'right' | 'left';
+
+export interface BadmintonLiveTeamPositions {
+  right: string | null;
+  left: string | null;
+}
+
+export interface BadmintonLiveScoreDetail {
+  version: 1;
+  kind: 'badminton_live';
+  /** Player IDs ordered as [rightServiceBox, leftServiceBox] (singles: [p1]) */
+  initialTeamA: [string] | [string, string];
+  initialTeamB: [string] | [string, string];
+  /** Team holding service at 0-0 */
+  initialServerTeam: BadmintonTeamSide;
+  /** false = Team A on left screen half; true = Team A on right screen half */
+  sidesSwapped: boolean;
+  /** Ordered sequence of rally winners; Tap appends, Undo pops */
+  rallyHistory: BadmintonTeamSide[];
+  /** Optional match timer timestamps (ms epoch) */
+  startedAtMs: number | null;
+  endedAtMs: number | null;
+  /** Monotonic optimistic-concurrency revision (starts at 0, +1 per saved write) */
+  revision: number;
+}
+
+export interface BadmintonLiveState {
+  scoreA: number;
+  scoreB: number;
+  servingTeam: BadmintonTeamSide;
+  serviceCourt: BadmintonServiceCourt;
+  serverPlayerId: string;
+  receiverPlayerId: string;
+  teamAPositions: BadmintonLiveTeamPositions;
+  teamBPositions: BadmintonLiveTeamPositions;
+  leftTeam: BadmintonTeamSide;
+  rightTeam: BadmintonTeamSide;
+  isTargetReached: boolean;
+}
+
+export type MatchScoreDetail = TournamentScoreDetail | BadmintonLiveScoreDetail;
+
 export type ErrorCode =
   | 'INVALID_PIN'
   | 'HOST_PIN_NOT_CONFIGURED'
   | 'RATE_LIMITED'
   | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
   | 'INSUFFICIENT_PLAYERS'
   | 'ROUND_ALREADY_STARTED'
+  | 'SESSION_NOT_ACTIVE'
+  | 'UMPIRE_NOT_ENABLED'
+  | 'MATCH_ALREADY_COMPLETED'
+  | 'REVISION_CONFLICT'
   | 'VALIDATION_ERROR'
   | 'NOT_FOUND'
   | 'PAYLOAD_TOO_LARGE'
@@ -203,6 +253,7 @@ export interface SessionDto {
   targetScore: number;
   totalRounds: number | null;
   perCourtQueue: boolean;
+  umpireEnabled?: boolean;
   rules: SessionRulesDto;
   startedAt: string;
   endedAt: string | null;
@@ -249,8 +300,116 @@ export interface MatchDto {
   teamAScore: number | null;
   teamBScore: number | null;
   scoreDetail: TournamentScoreDetail | null;
+  liveScoreDetail?: BadmintonLiveScoreDetail | null;
   status: MatchStatus;
   updatedAt: string;
+}
+
+// --- Umpire & Court Scoreboard DTOs ---
+
+export interface SetUmpirePinInput {
+  enabled: boolean;
+  pin?: string;
+}
+
+export interface SetUmpirePinResponse {
+  enabled: boolean;
+  pin?: string;
+  pinVersion: number;
+}
+
+export interface UmpireUnlockInput {
+  pin: string;
+  courtNumber: number;
+}
+
+export interface UmpireUnlockResponse {
+  isUmpire: true;
+  sessionId: string;
+  courtNumber: number;
+  pinVersion: number;
+}
+
+export interface UmpireLockResponse {
+  isUmpire: false;
+}
+
+export interface CourtScoreboardSessionDto {
+  id: string;
+  title: string;
+  status: SessionStatus;
+  sport: Sport;
+  format: SessionFormat;
+  scheduleMode: ScheduleMode;
+  courtCount: number;
+  targetScore: number;
+  umpireEnabled: boolean;
+}
+
+export interface CourtScoreboardAuthDto {
+  isHost: boolean;
+  isUmpireForCourt: boolean;
+}
+
+export interface CourtScoreboardPlayerDto {
+  id: string;
+  displayName: string;
+}
+
+export interface CourtScoreboardMatchDto {
+  id: string;
+  roundId: string;
+  roundNumber: number;
+  courtNumber: number;
+  status: MatchStatus;
+  teamA: CourtScoreboardPlayerDto[];
+  teamB: CourtScoreboardPlayerDto[];
+  teamAScore: number | null;
+  teamBScore: number | null;
+  scoreDetail: BadmintonLiveScoreDetail | null;
+  liveState: BadmintonLiveState | null;
+  updatedAt: string;
+}
+
+export interface CourtScoreboardResponse {
+  session: CourtScoreboardSessionDto;
+  auth: CourtScoreboardAuthDto;
+  courtNumber: number;
+  match: CourtScoreboardMatchDto | null;
+}
+
+export interface LiveScorePatchInput {
+  detail: BadmintonLiveScoreDetail;
+  expectedRevision?: number;
+}
+
+export interface FinishLiveMatchInput {
+  detail: BadmintonLiveScoreDetail;
+  allowAmericanoOverride?: boolean;
+}
+
+export interface BadmintonLiveMatchDto {
+  id: string;
+  roundId: string;
+  courtNumber: number;
+  teamA: string[];
+  teamB: string[];
+  teamAScore: number | null;
+  teamBScore: number | null;
+  scoreDetail: BadmintonLiveScoreDetail | null;
+  status: MatchStatus;
+  updatedAt: string;
+}
+
+export interface LiveScoreUpdateResponse {
+  match: BadmintonLiveMatchDto;
+  liveState: BadmintonLiveState;
+}
+
+export interface FinishLiveMatchResponse {
+  match: BadmintonLiveMatchDto;
+  roundStatus: RoundStatus;
+  leaderboard: SessionLeaderboardEntry[];
 }
 
 export interface RoundDto {

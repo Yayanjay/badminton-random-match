@@ -298,3 +298,59 @@ Non-blocking note:
 
 
 
+
+---
+
+## Multi-Court Badminton Live Umpire & BWF Scoreboard QA Plan (`ZAY-82`)
+
+Independently verifies `ZAY-79` (Backend + Option A Umpire PIN + additive migration `0005_umpire_scoreboard.sql`) and `ZAY-80` (Frontend Umpire/Scoreboard routes + `BadmintonCourtBoard.svelte` + `UmpireControlSheet.svelte`) on branch `feat/badminton-umpire-scoreboard`.
+
+### L. Acceptance Verification Matrix
+
+| Area | Verification Scope | Method | Status |
+|---|---|---|---|
+| **Typecheck & Build** | `npm run typecheck` (`tsc --noEmit` + `svelte-check`), `npm run build` | CLI | PASS (0 errors, 0 warnings; built in `3.14s`, JS bundle `553.79 kB`, PWA precache `11 entries`, `635.60 KiB`) |
+| **Full Test Suite** | All 14 test files (unit, API, property, security, payment, recap, multi-sport, umpire/scoreboard, E2E) | `npm test` | PASS (`14/14` files, `120/120` tests in `70.36s`) |
+| **E2E Flake Check** | 2 consecutive repeat runs of `tests/e2e-umpire-scoreboard.test.ts` + `tests/e2e-browser.test.ts` | `npx vitest run` ×2 | PASS (Run 1: `2/2` files, `9/9` tests in `66.02s`; Run 2: `2/2` files, `9/9` tests in `65.63s`; 0 flakes) |
+| **i18n & DOM Hygiene** | EN/ID key parity, `{@html}`, unsafe DOM sinks (`innerHTML`, `outerHTML`, `document.write`, `insertAdjacentHTML`, `eval`, `new Function`, `localStorage`, `sessionStorage`), emoji UI chrome | Node + grep across 5 new Svelte files | PASS (`553/553` keys, `76` `umpire.*`, `11` `scoreboard.*`, 0 missing/empty, 0 `{@html}`, 0 unsafe sinks, 0 emojis) |
+| **Concurrent 2-Court Live Scoring** | Simultaneous Umpire 1, Umpire 2, Public Scoreboard 1, Public Scoreboard 2; Court 1 updates Scoreboard 1 without affecting Court 2 | Independent Playwright probe | PASS |
+| **BWF Doubles (2v2) Positioning** | Initial `0-0` right-box serve, Swap Partners (`↑↓`) at `0-0`, even=right / odd=left, serving-side swap ONLY on serve win (not side-out), Swap Sides (`⇄`), multi-step Undo to `0-0`, deuce `20-20`→`23-21` + Finish + Round 2 auto-advance + leaderboard sync | Independent Playwright probe | PASS |
+| **BWF Singles (1v1) Positioning** | Initial `0-0` right-box serve, diagonal odd/even movement, Swap Partners hidden, Undo to `0-0` | Independent Playwright probe | PASS |
+| **Option A PIN Lifecycle & Isolation** | Wrong PIN localized error (no raw `401`), cross-court `403` on Court 2 `PATCH /live-score` & `POST /finish-live`, read-only DOM purity (0 edit buttons), immediate `401` lockout + re-unlock on PIN rotate, `401` after PIN disable, `Session ended` + 0 polls in `4.5s` after `End Session` | Independent Playwright probe | PASS |
+| **Americano Override** | `POST /finish-live` with partial score (`10-5`, target `21`) returns `400` without override and `200` with `allowAmericanoOverride: true` | Independent Playwright probe | PASS |
+| **Responsive Viewports & Touch Targets** | Portrait `360x800` & `375x812` Rotate-to-Landscape overlay + "Continue in portrait" fallback (`0px` overflow); mobile landscape `812x375` key controls `>=44px` (`0px` overflow) | Independent Playwright probe | PASS |
+| **Regression & Privacy** | Manual `ScoreEntrySheet` / Padel Mexicano score entry, Cost Splitter (`GET /expense`), Direct Session Leaderboard Share Link (`/leaderboard/session/:sid`), `0` `/api/payment-accounts` calls on public routes, `0` unexpected console/page/CSP errors | Independent Playwright probe + E2E suite | PASS |
+
+### M. Final Verification Result (`ZAY-82`, 2026-12-29)
+
+Verdict: **VERDICT: PASS** — **0 blocking defects**, **3 non-blocking notes** (carried forward from ZAY-80 review for optional polish).
+
+| Check | Command / Source | Result |
+|---|---|---|
+| Types & Svelte a11y | `npm run typecheck` | PASS — 0 errors, 0 warnings |
+| Production build | `npm run build` | PASS — `3.14s`; JS `553.79 kB`; PWA precache `11 entries` (`635.60 KiB`) |
+| Full regression suite | `npm test` | PASS — `14/14` files, `120/120` tests (`70.36s`) |
+| E2E repeatability (Run 1) | `npx vitest run tests/e2e-umpire-scoreboard.test.ts tests/e2e-browser.test.ts` | PASS — `2/2` files, `9/9` tests (`66.02s`; `e2e-umpire-scoreboard` `9178ms`) |
+| E2E repeatability (Run 2) | `npx vitest run tests/e2e-umpire-scoreboard.test.ts tests/e2e-browser.test.ts` | PASS — `2/2` files, `9/9` tests (`65.63s`; `e2e-umpire-scoreboard` `9216ms`) |
+| i18n parity & DOM safety | Node parity script + grep | PASS — `553/553` EN/ID keys, 0 `{@html}`, 0 unsafe sinks, 0 emojis |
+| Independent QA edge probe | `scratch/zay82-probe.mjs` (outside repo) against `dist/server/entry-node.js` + SQLite | PASS — `13/13` checks |
+
+Independent probe summary (`13/13` PASS):
+1. Option A wrong PIN shows clean localized error without leaking raw `401`.
+2. Mobile landscape `812x375` has `0px` horizontal overflow and all key controls `>=44px`.
+3. BWF Doubles 2v2: `0-0` right-box serve, Swap Partners at `0-0`, odd/even box movement, serving-side swap only on serve win, Swap Sides, and multi-step Undo back to `0-0`.
+4. Concurrent 2-Court scoring & Public Scoreboard 1/2 isolation with read-only DOM purity (0 edit controls).
+5. Option A cross-court isolation (`403` on Court 2 `PATCH /live-score` and `POST /finish-live`).
+6. Deuce `20-20` -> `23-21` completion, `Finish Match`, Round 2 generation, auto-advance on Scoreboard 1 & Umpire 1, and leaderboard sync (`8` player-match entries).
+7. Option A PIN lifecycle: rotate (`401` + UI re-unlock prompt), disable (`401`), and `End Session` (`Session ended` + 0 polls in `4.5s`).
+8. Direct Session Leaderboard share link (`/leaderboard/session/:sid`) renders `Completed` cleanly.
+9. BWF Singles 1v1: `0-0` right-box serve, diagonal odd/even movement, Swap Partners hidden, Undo back to `0-0`.
+10. Americano `POST /finish-live`: `400` without override, `200` with `allowAmericanoOverride: true`.
+11. Responsive portrait `360x800` & `375x812`: Rotate-to-Landscape overlay, "Continue in portrait" fallback, and `0px` horizontal overflow.
+12. Regression: Padel Mexicano creation, manual score entry (`PATCH /api/matches/:id/score`), and Cost Splitter (`GET /api/sessions/:id/expense`) OK.
+13. Zero `/api/payment-accounts` calls on public routes and zero unexpected console/page errors.
+
+Non-blocking notes (optional follow-up polish):
+1. Matches scored manually via `ScoreEntrySheet` (`scoreDetail: null`) show the waiting state on `/scoreboard` & `/umpire` rather than a synthesized final banner (previously noted in `ZAY-80` review).
+2. `allowAmericanoOverride` checkbox label in `UmpirePage.svelte` uses `min-h-[36px]` (recommend bumping to `min-h-[44px]` for strict touch target consistency).
+3. Minor cleanups noted in `ZAY-80` review: clear the 1s local clock interval in `ScoreboardPage.svelte` when ended, add `Escape` handling on the inline Finish dialog in `UmpirePage.svelte`, and clear flash/pop timers on unmount in `BadmintonCourtBoard.svelte`.
