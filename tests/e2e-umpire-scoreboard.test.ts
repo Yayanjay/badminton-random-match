@@ -273,7 +273,10 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       'umpire.conflict_synced',
       'umpire.rotate_title',
       'umpire.rotate_desc',
+      'umpire.rotate_fullscreen_cta',
       'umpire.continue_portrait',
+      'umpire.enter_fullscreen',
+      'umpire.exit_fullscreen',
       'scoreboard.live',
       'scoreboard.final',
       'scoreboard.winner_banner',
@@ -283,6 +286,7 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       'scoreboard.session_ended',
       'scoreboard.reconnecting',
       'scoreboard.fullscreen',
+      'scoreboard.exit_fullscreen',
       'scoreboard.portrait_tip',
     ];
 
@@ -290,6 +294,13 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       expect(enDict[key], `Missing EN key: ${key}`).toBeTruthy();
       expect(idDict[key], `Missing ID key: ${key}`).toBeTruthy();
     }
+  });
+
+  it('verifies compiled PWA manifest allows free orientation (any)', () => {
+    const manifestPath = path.join(REPO_ROOT, 'dist/web/manifest.webmanifest');
+    expect(fs.existsSync(manifestPath)).toBe(true);
+    const raw = fs.readFileSync(manifestPath, 'utf8');
+    expect(raw).toContain('"orientation":"any"');
   });
 
   it('runs end-to-end multi-court Host PIN setup, Umpire scoring, cross-court 403, public scoreboard polling, and portrait overflow checks', async () => {
@@ -537,6 +548,12 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       { timeout: 6000 },
     );
 
+    // Verify Escape closes the Finish Match dialog when not submitting
+    await umpire1Page.getByTestId('umpire-finish-btn').click();
+    await umpire1Page.getByRole('alertdialog').waitFor({ state: 'visible' });
+    await umpire1Page.keyboard.press('Escape');
+    await umpire1Page.getByRole('alertdialog').waitFor({ state: 'hidden' });
+
     // Umpire Court 1 Finishes match -> transitions to completed/waiting & Public Scoreboard shows Final banner
     await umpire1Page.getByTestId('umpire-finish-btn').click();
     await umpire1Page.getByTestId('confirm-finish-btn').click();
@@ -549,20 +566,111 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       timeout: 6000,
     });
 
-    // 6. Portrait viewport 360x640 & 375x667 checks (Rotate prompt + Continue in portrait + 0px overflow)
-    await umpire2Page.setViewportSize({ width: 360, height: 640 });
+    // 6. Fullscreen toggle, landscape lock & viewport checks (812x375, 360x800, 375x812)
+    await umpire2Page.setViewportSize({ width: 812, height: 375 });
+    await checkNoHorizontalOverflow(umpire2Page);
+
+    const landscapeFsBtn = umpire2Page.getByTestId('umpire-fullscreen-btn');
+    await landscapeFsBtn.waitFor({ state: 'visible' });
+    const landscapeFsBox = await landscapeFsBtn.boundingBox();
+    expect(landscapeFsBox).not.toBeNull();
+    expect(landscapeFsBox!.width).toBeGreaterThanOrEqual(44);
+    expect(landscapeFsBox!.height).toBeGreaterThanOrEqual(44);
+
+    // Instrument Fullscreen APIs to verify enter & exit toggle deterministically in headless Chromium
+    await umpire2Page.evaluate(() => {
+      const state = { activeEl: null as Element | null, requestCalls: 0, exitCalls: 0 };
+      (window as unknown as Record<string, unknown>).__fsSpy = state;
+
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        get: () => state.activeEl,
+      });
+
+      Element.prototype.requestFullscreen = function () {
+        state.requestCalls += 1;
+        state.activeEl = this;
+        document.dispatchEvent(new Event('fullscreenchange'));
+        return Promise.resolve();
+      };
+
+      Document.prototype.exitFullscreen = function () {
+        state.exitCalls += 1;
+        state.activeEl = null;
+        document.dispatchEvent(new Event('fullscreenchange'));
+        return Promise.resolve();
+      };
+    });
+
+    expect(await landscapeFsBtn.getAttribute('aria-label')).toBe('Full screen');
+    await landscapeFsBtn.click();
+    await umpire2Page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="umpire-fullscreen-btn"]')
+          ?.getAttribute('aria-label') === 'Exit full screen',
+    );
+    await landscapeFsBtn.click();
+    await umpire2Page.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="umpire-fullscreen-btn"]')
+          ?.getAttribute('aria-label') === 'Full screen',
+    );
+
+    const fsCounts = await umpire2Page.evaluate(() => {
+      const spy = (window as unknown as Record<string, { requestCalls: number; exitCalls: number }>)
+        .__fsSpy;
+      return { requestCalls: spy.requestCalls, exitCalls: spy.exitCalls };
+    });
+    expect(fsCounts.requestCalls).toBe(1);
+    expect(fsCounts.exitCalls).toBe(1);
+
+    // Portrait viewport 360x800 & 375x812 checks (Rotate overlay fullscreen CTA + portrait fallback + 0px overflow)
+    await umpire2Page.setViewportSize({ width: 360, height: 800 });
     await umpire2Page.getByTestId('portrait-rotate-overlay').waitFor({ state: 'visible' });
     await checkNoHorizontalOverflow(umpire2Page);
 
+    const portraitOverlayFsBtn = umpire2Page.getByTestId('portrait-fullscreen-btn');
+    await portraitOverlayFsBtn.waitFor({ state: 'visible' });
+    const portraitOverlayFsBox = await portraitOverlayFsBtn.boundingBox();
+    expect(portraitOverlayFsBox).not.toBeNull();
+    expect(portraitOverlayFsBox!.height).toBeGreaterThanOrEqual(44);
+
+    // Clicking portrait overlay CTA triggers requestFullscreen
+    await portraitOverlayFsBtn.click();
+    const afterOverlayCounts = await umpire2Page.evaluate(() => {
+      const spy = (window as unknown as Record<string, { requestCalls: number; exitCalls: number }>)
+        .__fsSpy;
+      return { requestCalls: spy.requestCalls, exitCalls: spy.exitCalls };
+    });
+    expect(afterOverlayCounts.requestCalls).toBe(2);
+
+    // Also check portrait overlay at 375x812
+    await umpire2Page.setViewportSize({ width: 375, height: 812 });
+    await checkNoHorizontalOverflow(umpire2Page);
+    const portraitOverlay375Box = await portraitOverlayFsBtn.boundingBox();
+    expect(portraitOverlay375Box).not.toBeNull();
+    expect(portraitOverlay375Box!.height).toBeGreaterThanOrEqual(44);
+
+    // Dismiss overlay to portrait fallback and verify umpire-fullscreen-btn >=44x44 & 0px overflow at 360x800 and 375x812
     await umpire2Page.getByTestId('continue-portrait-btn').click();
     await umpire2Page.getByTestId('portrait-rotate-overlay').waitFor({ state: 'hidden' });
-    await checkNoHorizontalOverflow(umpire2Page);
 
-    await umpire2Page.setViewportSize({ width: 375, height: 667 });
-    await checkNoHorizontalOverflow(umpire2Page);
+    for (const vp of [
+      { width: 360, height: 800 },
+      { width: 375, height: 812 },
+    ]) {
+      await umpire2Page.setViewportSize(vp);
+      await checkNoHorizontalOverflow(umpire2Page);
+      const btnBox = await umpire2Page.getByTestId('umpire-fullscreen-btn').boundingBox();
+      expect(btnBox).not.toBeNull();
+      expect(btnBox!.width).toBeGreaterThanOrEqual(44);
+      expect(btnBox!.height).toBeGreaterThanOrEqual(44);
+    }
 
-    // Public Scoreboard on Court 2 (still live) in portrait 360x640 & 375x667 -> no blocking wall, 0px overflow
-    await publicPage.setViewportSize({ width: 360, height: 640 });
+    // Public Scoreboard on Court 2 (still live) in portrait 360x800 & 375x812 -> no blocking wall, 0px overflow
+    await publicPage.setViewportSize({ width: 360, height: 800 });
     await publicPage.goto(`${baseUrl}/scoreboard/${sessionId}/court/2`, {
       waitUntil: 'networkidle',
     });
@@ -570,7 +678,7 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
     expect(await publicPage.getByTestId('portrait-rotate-overlay').count()).toBe(0);
     await checkNoHorizontalOverflow(publicPage);
 
-    await publicPage.setViewportSize({ width: 375, height: 667 });
+    await publicPage.setViewportSize({ width: 375, height: 812 });
     await checkNoHorizontalOverflow(publicPage);
 
     // Security & network hygiene checks

@@ -8,6 +8,8 @@
     Link2,
     ListOrdered,
     Lock,
+    Maximize2,
+    Minimize2,
     Monitor,
     Pause,
     Play,
@@ -17,6 +19,13 @@
     WifiOff,
   } from 'lucide-svelte';
   import { api, ApiClientError } from '$lib/api/client';
+  import {
+    enterLandscapeFullscreen,
+    exitLandscapeFullscreen,
+    isFullscreenSupported,
+    subscribeFullscreenChange,
+    toggleLandscapeFullscreen,
+  } from '$lib/fullscreen';
   import { i18n, t } from '$lib/i18n/index.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { cn, copyTextToClipboard, getCourtScoreboardUrl } from '$lib/utils';
@@ -87,11 +96,13 @@
   let finishError = $state<string | null>(null);
   let lockBusy = $state(false);
 
-  // Portrait orientation guard
+  // Portrait orientation guard & fullscreen state
   let isPortrait = $state(
     typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : false,
   );
   let allowPortrait = $state(false);
+  let fullscreenSupported = $state(false);
+  let isFullscreen = $state(false);
 
   const session = $derived(board?.session ?? null);
   const match = $derived(board?.match ?? null);
@@ -333,6 +344,18 @@
     };
   });
 
+  // Fullscreen capability & state subscription + clean exit on unmount
+  $effect(() => {
+    fullscreenSupported = isFullscreenSupported();
+    const unsubscribe = subscribeFullscreenChange((active) => {
+      isFullscreen = active;
+    });
+    return () => {
+      unsubscribe();
+      void exitLandscapeFullscreen();
+    };
+  });
+
   // Tick match timer display every second while running
   $effect(() => {
     if (!isTimerRunning) return;
@@ -436,6 +459,13 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
+    if (finishOpen) {
+      if (e.key === 'Escape' && !finishing) {
+        e.preventDefault();
+        finishOpen = false;
+      }
+      return;
+    }
     if (isUnlocked || loading || notAvailable || isSessionEnded || !session?.umpireEnabled) return;
     if (rateLimitedMinutes !== null) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -454,6 +484,7 @@
   // --- Optimistic Mutations & Single-Flight Sync Queue ---
 
   function dropToUnlockWithMessage(message: string) {
+    void exitLandscapeFullscreen();
     queuedDetail = null;
     inFlight = false;
     syncStatus = 'idle';
@@ -742,6 +773,7 @@
     lockBusy = true;
     try {
       await api.lockUmpire(sessionId);
+      void exitLandscapeFullscreen();
       menuOpen = false;
       queuedDetail = null;
       clearSyncTimers();
@@ -1056,14 +1088,27 @@
         </div>
         <h1 class="text-xl font-bold tracking-tight">{t('umpire.rotate_title')}</h1>
         <p class="mt-2 max-w-xs text-sm leading-5 text-slate-300">{t('umpire.rotate_desc')}</p>
-        <button
-          type="button"
-          data-testid="continue-portrait-btn"
-          class="mt-6 inline-flex min-h-11 items-center justify-center rounded-sm border border-white/25 bg-white/5 px-5 text-sm font-semibold text-white transition-colors hover:bg-white/15"
-          onclick={() => (allowPortrait = true)}
-        >
-          {t('umpire.continue_portrait')}
-        </button>
+        <div class="mt-6 flex w-full max-w-xs flex-col items-stretch gap-2.5">
+          {#if fullscreenSupported}
+            <button
+              type="button"
+              data-testid="portrait-fullscreen-btn"
+              class="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-sm bg-[#B8E635] px-5 text-sm font-bold text-[#0F172A] transition-colors hover:bg-[#a9d72b]"
+              onclick={() => void enterLandscapeFullscreen()}
+            >
+              <Maximize2 size={18} strokeWidth={2} />
+              <span>{t('umpire.rotate_fullscreen_cta')}</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            data-testid="continue-portrait-btn"
+            class="inline-flex min-h-11 w-full items-center justify-center rounded-sm border border-white/25 bg-white/5 px-5 text-sm font-semibold text-white transition-colors hover:bg-white/15"
+            onclick={() => (allowPortrait = true)}
+          >
+            {t('umpire.continue_portrait')}
+          </button>
+        </div>
       </div>
     {/if}
 
@@ -1174,7 +1219,7 @@
 
     <!-- Compact Bottom Utility Bar (56px + safe-area-inset-bottom) -->
     <div
-      class="flex min-h-[56px] shrink-0 items-center justify-between gap-2 border-t border-white/15 bg-[#0F172A] px-2.5 pb-[env(safe-area-inset-bottom)] sm:px-4"
+      class="flex min-h-[56px] shrink-0 items-center justify-between gap-1.5 border-t border-white/15 bg-[#0F172A] px-1.5 pb-[env(safe-area-inset-bottom)] sm:gap-2 sm:px-4"
     >
       <!-- Left Status Slot (hidden in portrait unless offline/syncing to guarantee 0px overflow) -->
       <div
@@ -1187,19 +1232,19 @@
           <span class="truncate text-white/90">{t('live.court', { n: courtNumber })}</span>
         {/if}
         {#if syncStatus === 'offline'}
-          <span class="inline-flex shrink-0 items-center gap-1 text-amber-300">
-            <WifiOff size={14} strokeWidth={2} />
+          <span class="inline-flex min-w-0 items-center gap-1 text-amber-300">
+            <WifiOff size={14} strokeWidth={2} class="shrink-0" />
             <span class="truncate">{t('umpire.offline_retrying')}</span>
           </span>
         {:else if showSyncingLabel}
-          <span class="shrink-0 text-slate-300">{t('umpire.syncing')}</span>
+          <span class="truncate text-slate-300">{t('umpire.syncing')}</span>
         {/if}
       </div>
 
       <!-- Right Action Controls (all >= 44x44px) -->
       <div
         class={cn(
-          'flex shrink-0 items-center gap-2',
+          'flex shrink-0 items-center gap-1 sm:gap-2',
           isPortrait && syncStatus === 'idle' && 'w-full justify-between',
         )}
       >
@@ -1237,7 +1282,7 @@
           aria-label={t('umpire.undo')}
           title={t('umpire.undo')}
           data-testid="umpire-undo-btn"
-          class="inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg px-2 text-slate-100 transition-colors hover:bg-white/10 disabled:opacity-40"
+          class="inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg px-1.5 text-slate-100 transition-colors hover:bg-white/10 disabled:opacity-40 sm:px-2"
           onclick={handleUndo}
         >
           <Undo2 size={20} strokeWidth={1.75} />
@@ -1253,7 +1298,8 @@
           title={t('umpire.finish')}
           data-testid="umpire-finish-btn"
           class={cn(
-            'inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg px-3 text-sm font-semibold transition-colors disabled:opacity-40',
+            'inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg text-sm font-semibold transition-colors disabled:opacity-40',
+            isPortrait ? 'px-2' : 'px-3',
             isFinishReady
               ? 'bg-[#B8E635] font-bold text-[#0F172A] hover:bg-[#a9d72b]'
               : 'bg-white/15 text-white hover:bg-white/25',
@@ -1265,6 +1311,23 @@
             <span>{t('umpire.finish')}</span>
           {/if}
         </button>
+
+        {#if fullscreenSupported}
+          <button
+            type="button"
+            aria-label={isFullscreen ? t('umpire.exit_fullscreen') : t('umpire.enter_fullscreen')}
+            title={isFullscreen ? t('umpire.exit_fullscreen') : t('umpire.enter_fullscreen')}
+            data-testid="umpire-fullscreen-btn"
+            class="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg text-slate-100 transition-colors hover:bg-white/10"
+            onclick={() => void toggleLandscapeFullscreen()}
+          >
+            {#if isFullscreen}
+              <Minimize2 size={19} strokeWidth={1.75} />
+            {:else}
+              <Maximize2 size={19} strokeWidth={1.75} />
+            {/if}
+          </button>
+        {/if}
 
         <button
           type="button"
@@ -1403,7 +1466,7 @@
         {:else if finishNeedsOverride}
           <div class="mt-3 space-y-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">
             <p class="font-medium">{t('score.must_sum', { total: session.targetScore })}</p>
-            <label class="flex min-h-[36px] cursor-pointer items-center gap-2 font-semibold">
+            <label class="flex min-h-[44px] cursor-pointer items-center gap-2 font-semibold">
               <input
                 type="checkbox"
                 class="h-4 w-4 accent-primary"

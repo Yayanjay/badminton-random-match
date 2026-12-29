@@ -553,7 +553,10 @@
   "umpire.conflict_synced": "Skor disinkronkan dari server",
   "umpire.rotate_title": "Putar layar mendatar",
   "umpire.rotate_desc": "Putar HP ke posisi mendatar agar posisi pemain dan area ketuk lebih luas.",
+  "umpire.rotate_fullscreen_cta": "Masuk layar penuh mendatar",
   "umpire.continue_portrait": "Lanjut posisi tegak",
+  "umpire.enter_fullscreen": "Layar penuh",
+  "umpire.exit_fullscreen": "Keluar layar penuh",
   "umpire.box_left": "Kiri",
   "umpire.box_right": "Kanan",
 
@@ -567,6 +570,7 @@
   "scoreboard.session_ended": "Sesi selesai",
   "scoreboard.reconnecting": "Menyambung ulang…",
   "scoreboard.fullscreen": "Layar penuh",
+  "scoreboard.exit_fullscreen": "Keluar layar penuh",
   "scoreboard.portrait_tip": "Putar mendatar untuk tampilan lapangan penuh",
 
   "err.generic": "Terjadi kesalahan. Coba lagi."

@@ -553,7 +553,10 @@
   "umpire.conflict_synced": "Score updated from server",
   "umpire.rotate_title": "Rotate to landscape",
   "umpire.rotate_desc": "Turn your phone sideways for full court positions and larger tap areas.",
+  "umpire.rotate_fullscreen_cta": "Enter landscape full screen",
   "umpire.continue_portrait": "Continue in portrait",
+  "umpire.enter_fullscreen": "Full screen",
+  "umpire.exit_fullscreen": "Exit full screen",
   "umpire.box_left": "Left",
   "umpire.box_right": "Right",
 
@@ -567,6 +570,7 @@
   "scoreboard.session_ended": "Session ended",
   "scoreboard.reconnecting": "Reconnecting…",
   "scoreboard.fullscreen": "Toggle fullscreen",
+  "scoreboard.exit_fullscreen": "Exit fullscreen",
   "scoreboard.portrait_tip": "Rotate sideways for full court view",
 
   "err.generic": "Something went wrong. Try again."
