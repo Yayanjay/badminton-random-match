@@ -48,6 +48,16 @@ export function getSessionLeaderboardUrl(sessionId: string): string {
   return `${origin}/leaderboard/session/${encodeURIComponent(sessionId)}`;
 }
 
+export function getCourtUmpireUrl(sessionId: string, courtNumber: number): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/umpire/${encodeURIComponent(sessionId)}/court/${encodeURIComponent(String(courtNumber))}`;
+}
+
+export function getCourtScoreboardUrl(sessionId: string, courtNumber: number): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/scoreboard/${encodeURIComponent(sessionId)}/court/${encodeURIComponent(String(courtNumber))}`;
+}
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {

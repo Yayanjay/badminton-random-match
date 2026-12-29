@@ -12,6 +12,7 @@
     Play,
     Receipt,
     Shuffle,
+    TabletSmartphone,
     Users,
     X,
   } from 'lucide-svelte';
@@ -27,6 +28,7 @@
   import type { CourtQueueSlotDto, MatchDto, RoundDto, SessionPlayerDto } from '$shared/types';
   import ManagePlayersSheet from '$lib/components/ManagePlayersSheet.svelte';
   import ScoreEntrySheet from '$lib/components/ScoreEntrySheet.svelte';
+  import UmpireControlSheet from '$lib/components/UmpireControlSheet.svelte';
   import Alert from '$lib/components/ui/Alert.svelte';
   import Badge from '$lib/components/ui/Badge.svelte';
   import Button from '$lib/components/ui/Button.svelte';
@@ -42,6 +44,7 @@
 
   let scoreMatch = $state<MatchDto | null>(null);
   let manageOpen = $state(false);
+  let umpireOpen = $state(false);
   let reshuffleConfirmOpen = $state(false);
   let pendingReshuffleRoundId = $state<string | null>(null);
   let nextRoundWarnOpen = $state(false);
@@ -443,6 +446,27 @@
       </div>
 
       <div class="flex shrink-0 items-center gap-1.5">
+        {#if app.isHost && snapshot.session.sport === 'badminton' && snapshot.session.status === 'active'}
+          <Button
+            variant="outline"
+            size="sm"
+            class="relative h-11 min-w-[44px] shrink-0 px-2.5 sm:px-3.5"
+            aria-label={t('umpire.host_btn')}
+            title={t('umpire.host_btn')}
+            data-testid="host-umpire-btn"
+            onclick={() => (umpireOpen = true)}
+          >
+            <TabletSmartphone size={16} strokeWidth={1.75} />
+            <span class="hidden sm:inline">{t('umpire.host_btn')}</span>
+            {#if snapshot.session.umpireEnabled}
+              <span
+                class="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[#B8E635] ring-1 ring-slate-900/20"
+                aria-hidden="true"
+                data-testid="umpire-active-dot"
+              ></span>
+            {/if}
+          </Button>
+        {/if}
         <Button
           variant="outline"
           size="sm"
@@ -1274,6 +1298,15 @@
       await doReshuffle();
     }}
   />
+
+  {#if app.isHost && snapshot.session.sport === 'badminton' && snapshot.session.status === 'active'}
+    <UmpireControlSheet
+      open={umpireOpen}
+      session={snapshot.session}
+      onClose={() => (umpireOpen = false)}
+      onChanged={() => app.refreshActiveSession(true)}
+    />
+  {/if}
 {/if}
 
 <ConfirmDialog

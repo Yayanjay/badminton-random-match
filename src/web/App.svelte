@@ -17,7 +17,9 @@
   import MorePage from './routes/MorePage.svelte';
   import PlayersPage from './routes/PlayersPage.svelte';
   import RankingPage from './routes/RankingPage.svelte';
+  import ScoreboardPage from './routes/ScoreboardPage.svelte';
   import SessionLeaderboardPage from './routes/SessionLeaderboardPage.svelte';
+  import UmpirePage from './routes/UmpirePage.svelte';
 
   onMount(() => {
     app.init();
@@ -46,6 +48,9 @@
       case 'club-leaderboard':
       case 'session-leaderboard':
         return t('nav.ranking');
+      case 'umpire':
+      case 'scoreboard':
+        return t('app.name');
     }
   });
 
@@ -69,6 +74,10 @@
     <ClubLeaderboardPage clubId={app.route.clubId} />
   {:else if app.route.name === 'session-leaderboard'}
     <SessionLeaderboardPage sessionId={app.route.sessionId} />
+  {:else if app.route.name === 'umpire'}
+    <UmpirePage sessionId={app.route.sessionId} courtNumber={app.route.courtNumber} />
+  {:else if app.route.name === 'scoreboard'}
+    <ScoreboardPage sessionId={app.route.sessionId} courtNumber={app.route.courtNumber} />
   {:else}
     <TopBar title={topTitle} showBack={!app.isTopLevelRoute} {backFallback} />
 

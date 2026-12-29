@@ -5,11 +5,16 @@ import type {
   AuthStatusResponse,
   BackupEnvelopeV1,
   ClubDto,
+  CourtScoreboardResponse,
   CreateClubInput,
   CreatePaymentAccountInput,
   CreatePlayerInput,
   CreateSessionInput,
   ErrorCode,
+  FinishLiveMatchInput,
+  FinishLiveMatchResponse,
+  LiveScorePatchInput,
+  LiveScoreUpdateResponse,
   MatchDto,
   PaymentAccountDto,
   PlayerDto,
@@ -25,8 +30,13 @@ import type {
   SessionSnapshotDto,
   SessionStatus,
   SetSessionPaymentAccountsInput,
+  SetUmpirePinInput,
+  SetUmpirePinResponse,
   Sport,
   SwapPlayersInput,
+  UmpireLockResponse,
+  UmpireUnlockInput,
+  UmpireUnlockResponse,
   UpdateClubInput,
   UpdateExpenseParticipantInput,
   UpdateMatchScoreInput,
@@ -320,6 +330,68 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(input),
     });
+  },
+
+  // Umpire & Live Court Scoreboard
+  setUmpirePin(sessionId: string, input: SetUmpirePinInput): Promise<SetUmpirePinResponse> {
+    return request<SetUmpirePinResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/umpire-pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  },
+  unlockUmpire(sessionId: string, input: UmpireUnlockInput): Promise<UmpireUnlockResponse> {
+    return request<UmpireUnlockResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/umpire/unlock`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
+  },
+  lockUmpire(sessionId: string): Promise<UmpireLockResponse> {
+    return request<UmpireLockResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/umpire/lock`,
+      {
+        method: 'POST',
+      },
+    );
+  },
+  getCourtScoreboard(
+    sessionId: string,
+    courtNumber: number,
+    etag?: string | null,
+  ): Promise<EtagResult<CourtScoreboardResponse>> {
+    return requestWithEtag<CourtScoreboardResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/courts/${encodeURIComponent(String(courtNumber))}/scoreboard`,
+      etag,
+    );
+  },
+  updateLiveScore(
+    matchId: string,
+    input: LiveScorePatchInput,
+  ): Promise<LiveScoreUpdateResponse> {
+    return request<LiveScoreUpdateResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/live-score`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(input),
+      },
+    );
+  },
+  finishLiveMatch(
+    matchId: string,
+    input: FinishLiveMatchInput,
+  ): Promise<FinishLiveMatchResponse> {
+    return request<FinishLiveMatchResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/finish-live`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    );
   },
 
   // Expenses

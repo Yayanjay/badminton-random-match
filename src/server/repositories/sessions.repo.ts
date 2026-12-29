@@ -44,10 +44,28 @@ interface SessionRow {
   avoid_repeats: number;
   fair_bench_rotation: number;
   per_court_queue: number;
+  umpire_pin_hash?: string | null;
+  umpire_pin_salt?: string | null;
+  umpire_pin_version?: number;
   started_at: string;
   ended_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface SessionUmpireAuthRow {
+  id: string;
+  title: string;
+  status: SessionStatus;
+  sport: Sport;
+  format: SessionFormat;
+  scheduleMode: ScheduleMode;
+  courtCount: number;
+  targetScore: number;
+  umpirePinHash: string | null;
+  umpirePinSalt: string | null;
+  umpirePinVersion: number;
+  updatedAt: string;
 }
 
 interface SessionListRow extends SessionRow {
@@ -93,6 +111,7 @@ function mapSession(row: SessionRow): SessionDto {
     targetScore: Number(row.target_score),
     totalRounds: row.total_rounds !== null ? Number(row.total_rounds) : null,
     perCourtQueue: Number(row.per_court_queue) === 1,
+    umpireEnabled: Boolean(row.umpire_pin_hash && row.umpire_pin_salt),
     rules: {
       skillBalancing: Number(row.skill_balancing) === 1,
       avoidRepeats: Number(row.avoid_repeats) === 1,
@@ -205,6 +224,100 @@ export class SessionsRepository {
       sessionId,
     ]);
     return row ? mapSession(row) : null;
+  }
+
+  async getSessionUmpireAuth(sessionId: string): Promise<SessionUmpireAuthRow | null> {
+    const row = await this.db.queryOne<{
+      id: string;
+      title: string;
+      status: SessionStatus;
+      sport?: Sport;
+      format: SessionFormat;
+      schedule_mode: ScheduleMode;
+      is_mexicano?: number;
+      court_count: number;
+      target_score: number;
+      umpire_pin_hash: string | null;
+      umpire_pin_salt: string | null;
+      umpire_pin_version: number;
+      updated_at: string;
+    }>(
+      `SELECT id, title, status, sport, format, schedule_mode, is_mexicano,
+              court_count, target_score,
+              umpire_pin_hash, umpire_pin_salt, umpire_pin_version, updated_at
+       FROM sessions
+       WHERE id = ?`,
+      [sessionId],
+    );
+    if (!row) return null;
+
+    const scheduleMode: ScheduleMode =
+      row.schedule_mode === 'americano' && Number(row.is_mexicano ?? 0) === 1
+        ? 'mexicano'
+        : row.schedule_mode;
+
+    return {
+      id: row.id,
+      title: row.title,
+      status: row.status,
+      sport: row.sport ?? 'badminton',
+      format: row.format,
+      scheduleMode,
+      courtCount: Number(row.court_count),
+      targetScore: Number(row.target_score),
+      umpirePinHash: row.umpire_pin_hash ?? null,
+      umpirePinSalt: row.umpire_pin_salt ?? null,
+      umpirePinVersion: Number(row.umpire_pin_version ?? 0),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async setSessionUmpirePin(
+    sessionId: string,
+    pinHash: string,
+    pinSalt: string,
+    now: string,
+  ): Promise<{ pinVersion: number }> {
+    const res = await this.db.execute(
+      `UPDATE sessions
+       SET umpire_pin_hash = ?,
+           umpire_pin_salt = ?,
+           umpire_pin_version = umpire_pin_version + 1,
+           updated_at = ?
+       WHERE id = ?`,
+      [pinHash, pinSalt, now, sessionId],
+    );
+    if (res.changes === 0) {
+      throw new AppError(404, 'NOT_FOUND', 'Session not found.');
+    }
+    const row = await this.db.queryOne<{ umpire_pin_version: number }>(
+      'SELECT umpire_pin_version FROM sessions WHERE id = ?',
+      [sessionId],
+    );
+    return { pinVersion: Number(row?.umpire_pin_version ?? 0) };
+  }
+
+  async clearSessionUmpirePin(
+    sessionId: string,
+    now: string,
+  ): Promise<{ pinVersion: number }> {
+    const res = await this.db.execute(
+      `UPDATE sessions
+       SET umpire_pin_hash = NULL,
+           umpire_pin_salt = NULL,
+           umpire_pin_version = umpire_pin_version + 1,
+           updated_at = ?
+       WHERE id = ?`,
+      [now, sessionId],
+    );
+    if (res.changes === 0) {
+      throw new AppError(404, 'NOT_FOUND', 'Session not found.');
+    }
+    const row = await this.db.queryOne<{ umpire_pin_version: number }>(
+      'SELECT umpire_pin_version FROM sessions WHERE id = ?',
+      [sessionId],
+    );
+    return { pinVersion: Number(row?.umpire_pin_version ?? 0) };
   }
 
   async getLatestActiveSessionId(): Promise<string | null> {
@@ -390,34 +503,64 @@ export class SessionsRepository {
       : (input.fairBenchRotation ?? existing.rules.fairBenchRotation);
 
     let nextEndedAt = existing.endedAt;
-    if (input.status === 'completed' && existing.status !== 'completed') {
+    const isCompleting = input.status === 'completed' && existing.status !== 'completed';
+    if (isCompleting) {
       nextEndedAt = now;
     } else if (input.status === 'active') {
       nextEndedAt = null;
     }
 
-    await this.db.execute(
-      `UPDATE sessions
-       SET title = ?, status = ?, gender_rule = ?, court_count = ?,
-           target_score = ?, total_rounds = ?,
-           skill_balancing = ?, avoid_repeats = ?, fair_bench_rotation = ?,
-           ended_at = ?, updated_at = ?
-       WHERE id = ?`,
-      [
-        nextTitle,
-        nextStatus,
-        nextGenderRule,
-        nextCourtCount,
-        nextTargetScore,
-        nextTotalRounds,
-        nextSkillBalancing ? 1 : 0,
-        nextAvoidRepeats ? 1 : 0,
-        nextFairBench ? 1 : 0,
-        nextEndedAt,
-        now,
-        sessionId,
-      ],
-    );
+    if (isCompleting) {
+      await this.db.execute(
+        `UPDATE sessions
+         SET title = ?, status = ?, gender_rule = ?, court_count = ?,
+             target_score = ?, total_rounds = ?,
+             skill_balancing = ?, avoid_repeats = ?, fair_bench_rotation = ?,
+             ended_at = ?,
+             umpire_pin_hash = NULL,
+             umpire_pin_salt = NULL,
+             umpire_pin_version = umpire_pin_version + 1,
+             updated_at = ?
+         WHERE id = ?`,
+        [
+          nextTitle,
+          nextStatus,
+          nextGenderRule,
+          nextCourtCount,
+          nextTargetScore,
+          nextTotalRounds,
+          nextSkillBalancing ? 1 : 0,
+          nextAvoidRepeats ? 1 : 0,
+          nextFairBench ? 1 : 0,
+          nextEndedAt,
+          now,
+          sessionId,
+        ],
+      );
+    } else {
+      await this.db.execute(
+        `UPDATE sessions
+         SET title = ?, status = ?, gender_rule = ?, court_count = ?,
+             target_score = ?, total_rounds = ?,
+             skill_balancing = ?, avoid_repeats = ?, fair_bench_rotation = ?,
+             ended_at = ?, updated_at = ?
+         WHERE id = ?`,
+        [
+          nextTitle,
+          nextStatus,
+          nextGenderRule,
+          nextCourtCount,
+          nextTargetScore,
+          nextTotalRounds,
+          nextSkillBalancing ? 1 : 0,
+          nextAvoidRepeats ? 1 : 0,
+          nextFairBench ? 1 : 0,
+          nextEndedAt,
+          now,
+          sessionId,
+        ],
+      );
+    }
 
     const updated = await this.getSessionById(sessionId);
     if (!updated) {

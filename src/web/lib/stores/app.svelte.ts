@@ -9,6 +9,8 @@ export type Route =
   | { name: 'ranking' }
   | { name: 'session-leaderboard'; sessionId: string }
   | { name: 'club-leaderboard'; clubId: string }
+  | { name: 'umpire'; sessionId: string; courtNumber: number }
+  | { name: 'scoreboard'; sessionId: string; courtNumber: number }
   | { name: 'players'; subtab?: 'roster' | 'setup' }
   | { name: 'history' }
   | { name: 'history-detail'; sessionId: string }
@@ -23,11 +25,39 @@ export interface ToastItem {
   variant: 'default' | 'success' | 'error';
 }
 
+function parseCourtRoute(
+  clean: string,
+  prefix: '/umpire/' | '/scoreboard/',
+  name: 'umpire' | 'scoreboard',
+): Route | null {
+  if (!clean.startsWith(prefix)) return null;
+  const rest = clean.slice(prefix.length);
+  const parts = rest.split('/');
+  if (parts.length !== 3 || parts[1] !== 'court') return null;
+  const rawSid = parts[0];
+  const rawCourt = parts[2];
+  if (!rawSid || !rawCourt || !/^[1-9]\d*$/.test(rawCourt)) return null;
+  const courtNumber = Number.parseInt(rawCourt, 10);
+  if (!Number.isSafeInteger(courtNumber) || courtNumber < 1) return null;
+  let sessionId = rawSid;
+  try {
+    sessionId = decodeURIComponent(rawSid);
+  } catch {
+    sessionId = rawSid;
+  }
+  if (!sessionId) return null;
+  return { name, sessionId, courtNumber };
+}
+
 function parsePathname(pathname: string): Route {
   const pathOnly = pathname.split('?')[0]?.split('#')[0] ?? '/';
   const clean = pathOnly.replace(/\/+$/, '') || '/';
   if (clean === '/' || clean === '/live') return { name: 'live' };
   if (clean === '/ranking') return { name: 'ranking' };
+  const umpireRoute = parseCourtRoute(clean, '/umpire/', 'umpire');
+  if (umpireRoute) return umpireRoute;
+  const scoreboardRoute = parseCourtRoute(clean, '/scoreboard/', 'scoreboard');
+  if (scoreboardRoute) return scoreboardRoute;
   if (clean.startsWith('/leaderboard/session/')) {
     const raw = clean.slice('/leaderboard/session/'.length);
     if (raw && !raw.includes('/')) {
@@ -121,16 +151,31 @@ class AppStore {
 
     window.addEventListener('popstate', () => {
       this.route = parsePathname(window.location.pathname);
+      if (this.route.name !== 'umpire' && this.route.name !== 'scoreboard') {
+        if (!this.authLoaded) void this.refreshAuth();
+        if (this.route.name === 'live' && !this.activeSnapshot) {
+          void this.refreshActiveSession(true);
+        }
+      }
     });
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && this.route.name !== 'session-leaderboard') {
+      if (
+        !document.hidden &&
+        this.route.name !== 'session-leaderboard' &&
+        this.route.name !== 'umpire' &&
+        this.route.name !== 'scoreboard'
+      ) {
         void this.refreshActiveSession(false);
       }
     });
 
-    void this.refreshAuth();
-    void this.refreshActiveSession(true);
+    if (this.route.name !== 'umpire' && this.route.name !== 'scoreboard') {
+      void this.refreshAuth();
+      void this.refreshActiveSession(true);
+    } else {
+      this.activeLoading = false;
+    }
     this.startPolling();
   }
 
@@ -143,6 +188,12 @@ class AppStore {
       }
     }
     this.route = parsePathname(path);
+    if (this.route.name !== 'umpire' && this.route.name !== 'scoreboard') {
+      if (!this.authLoaded) void this.refreshAuth();
+      if (this.route.name === 'live' && !this.activeSnapshot) {
+        void this.refreshActiveSession(true);
+      }
+    }
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     }

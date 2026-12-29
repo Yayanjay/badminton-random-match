@@ -1,4 +1,4 @@
-import { Hono, type Context } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { AppError } from '../shared/types.js';
 import {
   requireHostAuth,
@@ -27,6 +27,7 @@ import { createPaymentAccountsRoutes } from './routes/payment-accounts.routes.js
 import { createRoundsRoutes } from './routes/rounds.routes.js';
 import { createSessionsRoutes } from './routes/sessions.routes.js';
 import { createStatsRoutes } from './routes/stats.routes.js';
+import { createUmpireRoutes } from './routes/umpire.routes.js';
 
 export type { ClientIpResolver };
 
@@ -86,15 +87,27 @@ export function createApp(deps: CreateAppDeps): Hono {
   // Security headers on all responses (including error responses)
   app.use('*', securityHeadersMiddleware({ trustProxy }));
 
-  // Prevent caching of all /api/auth/* responses (including 4xx/5xx)
-  app.use('/api/auth/*', async (c, next) => {
+  // Prevent caching of all auth and umpire/live mutation responses (including 4xx/5xx)
+  const noStoreMiddleware: MiddlewareHandler = async (c, next) => {
     await next();
     c.header('Cache-Control', 'no-store');
-  });
+  };
+  app.use('/api/auth/*', noStoreMiddleware);
+  app.use('/api/sessions/:id/umpire-pin', noStoreMiddleware);
+  app.use('/api/sessions/:id/umpire/*', noStoreMiddleware);
+  app.use('/api/matches/:matchId/live-score', noStoreMiddleware);
+  app.use('/api/matches/:matchId/finish-live', noStoreMiddleware);
 
-  // SEC-02: Strict 4 KB cap on unauthenticated POST /api/auth/unlock
+  // SEC-02: Strict 4 KB cap on unauthenticated PIN unlock endpoints
   app.use(
     '/api/auth/unlock',
+    bodyLimitMiddleware({
+      maxBytes: AUTH_UNLOCK_MAX_BYTES,
+      errorMessage: 'Request body exceeds the 4 KB limit.',
+    }),
+  );
+  app.use(
+    '/api/sessions/:id/umpire/unlock',
     bodyLimitMiddleware({
       maxBytes: AUTH_UNLOCK_MAX_BYTES,
       errorMessage: 'Request body exceeds the 4 KB limit.',
@@ -108,7 +121,10 @@ export function createApp(deps: CreateAppDeps): Hono {
     bodyLimitMiddleware({
       maxBytes: API_JSON_MAX_BYTES,
       errorMessage: 'Request body exceeds the 256 KB limit.',
-      skip: (c) => c.req.path === '/api/auth/unlock' || c.req.path === '/api/backup/import',
+      skip: (c) =>
+        c.req.path === '/api/auth/unlock' ||
+        c.req.path === '/api/backup/import' ||
+        /^\/api\/sessions\/[^/]+\/umpire\/unlock$/.test(c.req.path),
     }),
   );
 
@@ -131,6 +147,20 @@ export function createApp(deps: CreateAppDeps): Hono {
     }),
   );
   app.route('/api', createRoundsRoutes({ sessionsRepo, roundsRepo, statsRepo, hostGuard, nowIso }));
+  app.route(
+    '/api',
+    createUmpireRoutes({
+      sessionsRepo,
+      roundsRepo,
+      statsRepo,
+      authConfig,
+      hostGuard,
+      rateLimiter,
+      clientIpResolver,
+      nowMs: nowFn,
+      nowIso,
+    }),
+  );
   app.route('/api', createExpensesRoutes({ expensesRepo, hostGuard, nowIso }));
   app.route('/api', createPaymentAccountsRoutes({ paymentAccountsRepo, hostGuard, nowIso }));
   app.route('/api', createStatsRoutes({ statsRepo }));
@@ -155,7 +185,10 @@ export function createApp(deps: CreateAppDeps): Hono {
   // Global error handler returning standard { error: { code, message, details? } } envelope
   app.onError((err, c) => {
     if (err instanceof AppError) {
-      return c.json(err.toEnvelope(), err.status as 400 | 401 | 404 | 409 | 413 | 429 | 500 | 503);
+      return c.json(
+        err.toEnvelope(),
+        err.status as 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 503,
+      );
     }
 
     // Never leak internal SQL errors or secrets
