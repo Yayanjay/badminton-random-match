@@ -127,6 +127,35 @@
   }
 </script>
 
+{#snippet scoreTile(side: 'left' | 'right', score: number, isServing: boolean)}
+  <div
+    data-testid={side === 'left' ? 'score-tile-left' : 'score-tile-right'}
+    data-serving-tile={isServing ? 'true' : 'false'}
+    class={cn(
+      'inline-flex items-center justify-center bg-[#090E1A]/90 shadow-[0_4px_16px_rgba(2,6,23,0.35)] transition duration-150',
+      portrait
+        ? 'min-w-[6.25rem] rounded-xl border-2 px-4 py-1.5'
+        : interactive
+          ? 'min-w-[7.5rem] rounded-2xl border-[2.5px] px-4 py-1.5 sm:min-w-[9.5rem] sm:px-6 sm:py-2.5'
+          : 'min-w-[8.5rem] rounded-2xl border-[2.5px] px-5 py-2 sm:min-w-[11rem] sm:px-7 sm:py-3',
+      isServing ? 'border-[#B8E635]' : 'border-white/60',
+      popSide === side && 'scale-[1.04]',
+    )}
+  >
+    <span
+      data-testid={side === 'left' ? 'score-left' : 'score-right'}
+      class="font-extrabold leading-[0.95] tracking-tight text-white tabular-nums"
+      style={portrait
+        ? 'font-size: clamp(3.75rem, 13vh, 6rem);'
+        : interactive
+          ? 'font-size: clamp(5rem, 24vh, 11.5rem);'
+          : 'font-size: clamp(6.25rem, 34vh, 15.5rem);'}
+    >
+      {formatScore(score)}
+    </span>
+  </div>
+{/snippet}
+
 {#snippet playerSlot(
   playerId: string | null,
   align: 'left' | 'right',
@@ -289,16 +318,7 @@
       <!-- Portrait Stacked Top Half -->
       <div class="pointer-events-none relative z-20 flex h-full w-full flex-col justify-between px-4 py-3">
         <div class="flex flex-1 items-center justify-center">
-          <span
-            data-testid="score-left"
-            class={cn(
-              'font-extrabold leading-none tracking-tight text-white tabular-nums transition-transform duration-150 [text-shadow:0_2px_12px_rgba(15,23,42,0.22)]',
-              popSide === 'left' && 'scale-[1.04]',
-            )}
-            style="font-size: clamp(3.75rem, 13vh, 6rem);"
-          >
-            {formatScore(leftScore)}
-          </span>
+          {@render scoreTile('left', leftScore, leftServing)}
         </div>
 
         <div class="grid grid-cols-2 items-end gap-2">
@@ -332,18 +352,7 @@
 
         <!-- Center Oversized Score -->
         <div class="flex flex-1 items-center justify-center">
-          <span
-            data-testid="score-left"
-            class={cn(
-              'font-extrabold leading-none tracking-tight text-white tabular-nums transition-transform duration-150 [text-shadow:0_2px_12px_rgba(15,23,42,0.22)]',
-              popSide === 'left' && 'scale-[1.04]',
-            )}
-            style={interactive
-              ? 'font-size: clamp(5.25rem, 22vh, 10.5rem);'
-              : 'font-size: clamp(6rem, 28vh, 14rem);'}
-          >
-            {formatScore(leftScore)}
-          </span>
+          {@render scoreTile('left', leftScore, leftServing)}
         </div>
 
         <!-- Bottom-Left Service Box (right / even) + Swap Partners at 0-0 -->
@@ -467,16 +476,7 @@
         </div>
 
         <div class="flex flex-1 items-center justify-center">
-          <span
-            data-testid="score-right"
-            class={cn(
-              'font-extrabold leading-none tracking-tight text-white tabular-nums transition-transform duration-150 [text-shadow:0_2px_12px_rgba(15,23,42,0.22)]',
-              popSide === 'right' && 'scale-[1.04]',
-            )}
-            style="font-size: clamp(3.75rem, 13vh, 6rem);"
-          >
-            {formatScore(rightScore)}
-          </span>
+          {@render scoreTile('right', rightScore, rightServing)}
         </div>
       </div>
     {:else}
@@ -508,18 +508,7 @@
 
         <!-- Center Oversized Score -->
         <div class="flex flex-1 items-center justify-center">
-          <span
-            data-testid="score-right"
-            class={cn(
-              'font-extrabold leading-none tracking-tight text-white tabular-nums transition-transform duration-150 [text-shadow:0_2px_12px_rgba(15,23,42,0.22)]',
-              popSide === 'right' && 'scale-[1.04]',
-            )}
-            style={interactive
-              ? 'font-size: clamp(5.25rem, 22vh, 10.5rem);'
-              : 'font-size: clamp(6rem, 28vh, 14rem);'}
-          >
-            {formatScore(rightScore)}
-          </span>
+          {@render scoreTile('right', rightScore, rightServing)}
         </div>
 
         <!-- Bottom-Right Service Box (left / odd) -->

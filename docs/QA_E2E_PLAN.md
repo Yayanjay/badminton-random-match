@@ -390,3 +390,39 @@ Verdict: **VERDICT: PASS** — **0 blocking defects**, **0 new regressions**.
 | Independent QA probe | `scratch/zay84-probe.mjs` (outside repo) | PASS — `7/7` checks |
 
 Unchecked on physical hardware: real Android Chrome landscape orientation lock and real iOS Safari/standalone PWA viewport insets.
+
+---
+
+## High-Contrast Scoreboard & Umpire Score Tiles QA Plan (`ZAY-86`)
+
+Independently verifies `ZAY-85` (Option 1 dark flip-card score plaques + Shuttle Volt serving border on both `/scoreboard` and `/umpire`) on branch `feat/scoreboard-high-contrast-tiles`.
+
+### P. Acceptance Verification Matrix
+
+| Area | Verification Scope | Method | Status |
+|---|---|---|---|
+| **Diff Scope Purity** | Empty diff on `src/server/` & `migrations/`; only `BadmintonCourtBoard.svelte` + `e2e-umpire-scoreboard.test.ts` modified by FE (plus local-only `wrangler.toml`) | `git diff --stat -- src/server migrations` & `git status --short` | PASS |
+| **Typecheck & Build** | `npm run typecheck`, `npm run build` | CLI | PASS (0 errors, 0 warnings; built in `3.12s`; JS `556.76 kB`; PWA precache `11 entries`, `639.70 KiB`) |
+| **Full Test Suite** | All 14 test files | `npm test` | PASS (`14/14` files, `121/121` tests in `66.65s`) |
+| **E2E Flake Check** | 2 consecutive runs of `tests/e2e-umpire-scoreboard.test.ts` + `tests/e2e-browser.test.ts` | `npx vitest run` ×2 | PASS (Run 1: `2/2` files, `10/10` tests in `66.01s`; Run 2: `2/2` files, `10/10` tests in `65.75s`; 0 flakes) |
+| **i18n & DOM Hygiene** | EN/ID key parity, `{@html}`, unsafe DOM sinks, emoji UI chrome | Node + grep | PASS (`557/557` keys, 0 missing/empty, 0 `{@html}`, 0 unsafe sinks, 0 emojis) |
+| **Computed Styles & Serving Border** | `bg: rgba(9, 14, 26, 0.9)`, `borderTopWidth >= 2px`, serving `rgb(184, 230, 53)` (`#B8E635`), non-serving/completed `rgba(255, 255, 255, 0.6)`, dynamic swap on side-out, both white-translucent on finish | Independent Playwright probe (`scratch/zay86-probe.mjs`) | PASS (tested on double-digit `14-11` -> `15-12` -> completed) |
+| **Center Tap-Through** | Direct center click on `score-tile-left` / `score-tile-right` in `/umpire` triggers +1 via `tap-half-*` (`pointer-events: none` passthrough) | Independent Playwright probe | PASS |
+| **6-Viewport Geometry & Privacy** | `0px` horizontal overflow & `0` bounding-box overlaps (tiles vs 4 player boxes, `swap-sides-btn`, header, bottom bar) across `360x800`, `375x812`, `667x375`, `812x375`, `1280x720`, `1920x1080` on both `/umpire` and `/scoreboard`; `0` `/api/payment-accounts` calls; `0` unexpected console/page errors | Independent Playwright probe | PASS |
+
+### Q. Final Verification Result (`ZAY-86`, 2026-12-30)
+
+Verdict: **VERDICT: PASS** — **0 blocking defects**, **0 regressions**.
+
+| Check | Command / Source | Result |
+|---|---|---|
+| Backend/DB diff | `git diff --stat -- src/server migrations` | PASS — empty |
+| Types & Svelte a11y | `npm run typecheck` | PASS — 0 errors, 0 warnings |
+| Production build | `npm run build` | PASS — `3.12s`; JS `556.76 kB`; PWA precache `11 entries` (`639.70 KiB`) |
+| Full regression suite | `npm test` | PASS — `14/14` files, `121/121` tests (`66.65s`) |
+| E2E repeatability (Run 1) | `npx vitest run tests/e2e-umpire-scoreboard.test.ts tests/e2e-browser.test.ts` | PASS — `2/2` files, `10/10` tests (`66.01s`; `e2e-umpire-scoreboard` `9674ms`) |
+| E2E repeatability (Run 2) | `npx vitest run tests/e2e-umpire-scoreboard.test.ts tests/e2e-browser.test.ts` | PASS — `2/2` files, `10/10` tests (`65.75s`; `e2e-umpire-scoreboard` `9530ms`) |
+| i18n parity & DOM safety | Node parity script + grep | PASS — `557/557` EN/ID keys, 0 `{@html}`, 0 unsafe sinks, 0 emojis |
+| Independent QA probe | `scratch/zay86-probe.mjs` (outside repo) | PASS — `6/6` checks (12 route × viewport combos) |
+
+Unchecked on physical hardware: real-world viewing distance legibility under bright outdoor/hall glare on physical phones/tablets/TVs.
