@@ -103,6 +103,126 @@ async function checkNoHorizontalOverflow(page: Page) {
   expect(dims.scrollWidth).toBeLessThanOrEqual(dims.clientWidth);
 }
 
+type Rect = { x: number; y: number; width: number; height: number };
+
+function rectsOverlap(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+function expectNoRectOverlap(a: Rect | null, b: Rect | null, label: string) {
+  expect(a, `${label}: first rect missing`).not.toBeNull();
+  expect(b, `${label}: second rect missing`).not.toBeNull();
+  expect(
+    rectsOverlap(a!, b!),
+    `${label}: unexpected overlap ${JSON.stringify({ a, b })}`,
+  ).toBe(false);
+}
+
+async function clickCenterOfTestId(page: Page, testId: string) {
+  const loc = page.getByTestId(testId);
+  await loc.waitFor({ state: 'visible' });
+  const box = await loc.boundingBox();
+  expect(box, `Missing bounding box for ${testId}`).not.toBeNull();
+  await page.mouse.click(box!.x + box!.width / 2, box!.y + box!.height / 2);
+}
+
+async function waitForBoardOrientation(
+  page: Page,
+  vp: { width: number; height: number },
+) {
+  const expectPortrait = vp.height > vp.width;
+  await page.waitForFunction(
+    ({ isPortrait, width, height }) => {
+      if (
+        Math.abs(window.innerWidth - width) > 1 ||
+        Math.abs(window.innerHeight - height) > 1
+      ) {
+        return false;
+      }
+
+      const leftHalf = document.querySelector('[data-testid="court-half-left"]');
+      const rightHalf = document.querySelector('[data-testid="court-half-right"]');
+      const leftTile = document.querySelector('[data-testid="score-tile-left"]');
+      const rightTile = document.querySelector('[data-testid="score-tile-right"]');
+      const boxLeftTop = document.querySelector('[data-testid="box-left-top"]');
+      const boxLeftBottom = document.querySelector('[data-testid="box-left-bottom"]');
+      const boxRightTop = document.querySelector('[data-testid="box-right-top"]');
+      const boxRightBottom = document.querySelector('[data-testid="box-right-bottom"]');
+
+      const els = [
+        leftHalf,
+        rightHalf,
+        leftTile,
+        rightTile,
+        boxLeftTop,
+        boxLeftBottom,
+        boxRightTop,
+        boxRightBottom,
+      ];
+      if (els.some((el) => !el || !el.isConnected)) return false;
+
+      const rects = els.map((el) => el!.getBoundingClientRect());
+      if (rects.some((r) => r.width <= 0 || r.height <= 0)) return false;
+
+      const [leftHalfRect, rightHalfRect, leftTileRect, rightTileRect] = rects;
+
+      if (isPortrait) {
+        return (
+          rightHalfRect.top >= leftHalfRect.bottom - 2 &&
+          rightTileRect.top >= leftTileRect.bottom - 2
+        );
+      }
+      return (
+        rightHalfRect.left >= leftHalfRect.right - 2 &&
+        rightTileRect.left >= leftTileRect.right - 2
+      );
+    },
+    { isPortrait: expectPortrait, width: vp.width, height: vp.height },
+    { timeout: 5000 },
+  );
+}
+
+async function assertScoreTilesNoOverlap(
+  page: Page,
+  opts: { interactive: boolean; label: string },
+) {
+  const vp = page.viewportSize();
+  if (vp) {
+    await waitForBoardOrientation(page, vp);
+  }
+
+  const leftTile = page.getByTestId('score-tile-left');
+  const rightTile = page.getByTestId('score-tile-right');
+  await leftTile.waitFor({ state: 'visible' });
+  await rightTile.waitFor({ state: 'visible' });
+
+  const leftTileBox = await leftTile.boundingBox();
+  const rightTileBox = await rightTile.boundingBox();
+  const boxLeftTop = await page.getByTestId('box-left-top').boundingBox();
+  const boxLeftBottom = await page.getByTestId('box-left-bottom').boundingBox();
+  const boxRightTop = await page.getByTestId('box-right-top').boundingBox();
+  const boxRightBottom = await page.getByTestId('box-right-bottom').boundingBox();
+
+  expectNoRectOverlap(leftTileBox, rightTileBox, `${opts.label} left-vs-right tile`);
+  expectNoRectOverlap(leftTileBox, boxLeftTop, `${opts.label} left-tile vs box-left-top`);
+  expectNoRectOverlap(leftTileBox, boxLeftBottom, `${opts.label} left-tile vs box-left-bottom`);
+  expectNoRectOverlap(rightTileBox, boxRightTop, `${opts.label} right-tile vs box-right-top`);
+  expectNoRectOverlap(rightTileBox, boxRightBottom, `${opts.label} right-tile vs box-right-bottom`);
+
+  if (opts.interactive) {
+    const swapSidesBox = await page.getByTestId('swap-sides-btn').boundingBox();
+    const bottomBarBox = await page
+      .getByTestId('umpire-finish-btn')
+      .locator('../..')
+      .boundingBox();
+
+    expectNoRectOverlap(leftTileBox, swapSidesBox, `${opts.label} left-tile vs swap-sides-btn`);
+    expectNoRectOverlap(rightTileBox, swapSidesBox, `${opts.label} right-tile vs swap-sides-btn`);
+    expectNoRectOverlap(leftTileBox, bottomBarBox, `${opts.label} left-tile vs bottom-bar`);
+    expectNoRectOverlap(rightTileBox, bottomBarBox, `${opts.label} right-tile vs bottom-bar`);
+  }
+}
+
 describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (ZAY-80)', () => {
   let browser: Browser;
   let serverProc: ChildProcess | null = null;
@@ -401,6 +521,14 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
     // Initial 0-0 BWF diagonal service boxes:
     // Left Half (Team A): Bottom-Left = right box (even), holding initial server shuttlecock
     // Right Half (Team B): Top-Right = right box (even), holding diagonal receiver dot
+    await umpire1Page.getByTestId('score-tile-left').waitFor({ state: 'visible' });
+    await umpire1Page.getByTestId('score-tile-right').waitFor({ state: 'visible' });
+    expect(await umpire1Page.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'true',
+    );
+    expect(
+      await umpire1Page.getByTestId('score-tile-right').getAttribute('data-serving-tile'),
+    ).toBe('false');
     expect(await umpire1Page.getByTestId('score-left').innerText()).toBe('00');
     expect(await umpire1Page.getByTestId('score-right').innerText()).toBe('00');
     expect(await umpire1Page.getByTestId('court-half-left').getAttribute('data-team')).toBe('A');
@@ -416,11 +544,17 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       .getAttribute('data-player-id');
     expect(initialServerId).toBeTruthy();
 
-    // Tap Left Half (+1 Team A -> 01-00): Team A server moves to Top-Left (left box, odd score 1)
-    await umpire1Page.getByTestId('tap-half-left').click();
+    // Tap directly at the center of score-tile-left (verifies pointer-events-none passthrough -> +1 Team A -> 01-00)
+    await clickCenterOfTestId(umpire1Page, 'score-tile-left');
     await umpire1Page.waitForFunction(
       () => document.querySelector('[data-testid="score-left"]')?.textContent?.trim() === '01',
     );
+    expect(await umpire1Page.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'true',
+    );
+    expect(
+      await umpire1Page.getByTestId('score-tile-right').getAttribute('data-serving-tile'),
+    ).toBe('false');
     expect(
       await umpire1Page.getByTestId('box-left-top').locator('[data-serving="true"]').getAttribute('data-player-id'),
     ).toBe(initialServerId);
@@ -428,12 +562,19 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       await umpire1Page.getByTestId('box-right-bottom').locator('[data-receiving="true"]').count(),
     ).toBe(1);
 
-    // Wait >200ms (anti-double-tap guard) then tap Right Half (+1 Team B -> 01-01 side-out)
+    // Wait >200ms (anti-double-tap guard) then tap directly at the center of score-tile-right (+1 Team B -> 01-01 side-out)
     await umpire1Page.waitForTimeout(220);
-    await umpire1Page.getByTestId('tap-half-right').click();
+    await clickCenterOfTestId(umpire1Page, 'score-tile-right');
     await umpire1Page.waitForFunction(
       () => document.querySelector('[data-testid="score-right"]')?.textContent?.trim() === '01',
     );
+    // Serving highlight flips to right tile
+    expect(await umpire1Page.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'false',
+    );
+    expect(
+      await umpire1Page.getByTestId('score-tile-right').getAttribute('data-serving-tile'),
+    ).toBe('true');
     // Team B serves from Bottom-Right (odd score 1)
     expect(
       await umpire1Page.getByTestId('box-right-bottom').locator('[data-serving="true"]').count(),
@@ -444,6 +585,12 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
     await umpire1Page.waitForFunction(
       () => document.querySelector('[data-testid="score-right"]')?.textContent?.trim() === '00',
     );
+    expect(await umpire1Page.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'true',
+    );
+    expect(
+      await umpire1Page.getByTestId('score-tile-right').getAttribute('data-serving-tile'),
+    ).toBe('false');
     expect(
       await umpire1Page.getByTestId('box-left-top').locator('[data-serving="true"]').getAttribute('data-player-id'),
     ).toBe(initialServerId);
@@ -455,6 +602,12 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
     );
     expect(await umpire1Page.getByTestId('score-left').innerText()).toBe('00');
     expect(await umpire1Page.getByTestId('score-right').innerText()).toBe('01');
+    expect(await umpire1Page.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'false',
+    );
+    expect(
+      await umpire1Page.getByTestId('score-tile-right').getAttribute('data-serving-tile'),
+    ).toBe('true');
     // Team A is now on Right Half, odd score 1 -> Bottom-Right box serves
     expect(
       await umpire1Page.getByTestId('box-right-bottom').locator('[data-serving="true"]').getAttribute('data-player-id'),
@@ -465,6 +618,12 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
     await umpire1Page.waitForFunction(
       () => document.querySelector('[data-testid="court-half-left"]')?.getAttribute('data-team') === 'A',
     );
+    expect(await umpire1Page.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'true',
+    );
+    expect(
+      await umpire1Page.getByTestId('score-tile-right').getAttribute('data-serving-tile'),
+    ).toBe('false');
 
     // 3. Cross-court isolation: Umpire Court 1 attempting PATCH on Court 2 match gets 403
     const crossCourtStatus = await umpire1Page.evaluate(
@@ -520,10 +679,20 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       waitUntil: 'networkidle',
     });
     await publicPage.getByTestId('scoreboard-live-badge').waitFor({ state: 'visible', timeout: 5000 });
+    await publicPage.getByTestId('score-tile-left').waitFor({ state: 'visible' });
+    await publicPage.getByTestId('score-tile-right').waitFor({ state: 'visible' });
+    expect(await publicPage.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'true',
+    );
+    expect(await publicPage.getByTestId('score-tile-right').getAttribute('data-serving-tile')).toBe(
+      'false',
+    );
     expect(await publicPage.getByTestId('score-left').innerText()).toBe('01');
     expect(await publicPage.getByTestId('score-right').innerText()).toBe('00');
 
-    // Verify ZERO edit controls in public scoreboard DOM
+    // Verify ZERO edit controls & ZERO interactive buttons inside court halves in public scoreboard DOM
+    expect(await publicPage.getByTestId('court-half-left').locator('button').count()).toBe(0);
+    expect(await publicPage.getByTestId('court-half-right').locator('button').count()).toBe(0);
     for (const testId of [
       'tap-half-left',
       'tap-half-right',
@@ -565,10 +734,27 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       state: 'visible',
       timeout: 6000,
     });
+    // Completed match clears serving highlight on both score tiles
+    expect(await publicPage.getByTestId('score-tile-left').getAttribute('data-serving-tile')).toBe(
+      'false',
+    );
+    expect(await publicPage.getByTestId('score-tile-right').getAttribute('data-serving-tile')).toBe(
+      'false',
+    );
 
-    // 6. Fullscreen toggle, landscape lock & viewport checks (812x375, 360x800, 375x812)
-    await umpire2Page.setViewportSize({ width: 812, height: 375 });
-    await checkNoHorizontalOverflow(umpire2Page);
+    // 6. Fullscreen toggle, landscape lock & viewport checks (667x375, 812x375, 360x800, 375x812)
+    for (const vp of [
+      { width: 667, height: 375 },
+      { width: 812, height: 375 },
+    ]) {
+      await umpire2Page.setViewportSize(vp);
+      await waitForBoardOrientation(umpire2Page, vp);
+      await checkNoHorizontalOverflow(umpire2Page);
+      await assertScoreTilesNoOverlap(umpire2Page, {
+        interactive: true,
+        label: `umpire landscape ${vp.width}x${vp.height}`,
+      });
+    }
 
     const landscapeFsBtn = umpire2Page.getByTestId('umpire-fullscreen-btn');
     await landscapeFsBtn.waitFor({ state: 'visible' });
@@ -662,24 +848,41 @@ describe('Playwright E2E — Multi-Court Badminton Umpire & Public Scoreboard (Z
       { width: 375, height: 812 },
     ]) {
       await umpire2Page.setViewportSize(vp);
+      await waitForBoardOrientation(umpire2Page, vp);
       await checkNoHorizontalOverflow(umpire2Page);
+      await assertScoreTilesNoOverlap(umpire2Page, {
+        interactive: true,
+        label: `umpire portrait ${vp.width}x${vp.height}`,
+      });
       const btnBox = await umpire2Page.getByTestId('umpire-fullscreen-btn').boundingBox();
       expect(btnBox).not.toBeNull();
       expect(btnBox!.width).toBeGreaterThanOrEqual(44);
       expect(btnBox!.height).toBeGreaterThanOrEqual(44);
     }
 
-    // Public Scoreboard on Court 2 (still live) in portrait 360x800 & 375x812 -> no blocking wall, 0px overflow
-    await publicPage.setViewportSize({ width: 360, height: 800 });
+    // Public Scoreboard on Court 2 (still live) across landscape & portrait viewports -> no blocking wall, 0px overflow, zero overlap, zero buttons inside court halves
     await publicPage.goto(`${baseUrl}/scoreboard/${sessionId}/court/2`, {
       waitUntil: 'networkidle',
     });
     await publicPage.getByTestId('scoreboard-live-badge').waitFor({ state: 'visible', timeout: 5000 });
-    expect(await publicPage.getByTestId('portrait-rotate-overlay').count()).toBe(0);
-    await checkNoHorizontalOverflow(publicPage);
 
-    await publicPage.setViewportSize({ width: 375, height: 812 });
-    await checkNoHorizontalOverflow(publicPage);
+    for (const vp of [
+      { width: 667, height: 375 },
+      { width: 812, height: 375 },
+      { width: 360, height: 800 },
+      { width: 375, height: 812 },
+    ]) {
+      await publicPage.setViewportSize(vp);
+      await waitForBoardOrientation(publicPage, vp);
+      expect(await publicPage.getByTestId('portrait-rotate-overlay').count()).toBe(0);
+      await checkNoHorizontalOverflow(publicPage);
+      await assertScoreTilesNoOverlap(publicPage, {
+        interactive: false,
+        label: `scoreboard ${vp.width}x${vp.height}`,
+      });
+      expect(await publicPage.getByTestId('court-half-left').locator('button').count()).toBe(0);
+      expect(await publicPage.getByTestId('court-half-right').locator('button').count()).toBe(0);
+    }
 
     // Security & network hygiene checks
     expect(umpirePaymentRequests).toEqual([]);
